@@ -55,6 +55,40 @@ try:
 except ImportError:
     yt_dlp = None  # type: ignore[assignment]
 
+
+def _srptools_compat() -> None:
+    """Let pyatv 0.18.0 open RAOP sessions with srptools 2.0.
+
+    srptools 2.0 (2026-10-26) made SRPClientSession's private key
+    keyword-only, and pyatv 0.18.0 passes it positionally: every AirPlay
+    stream died with "SRPClientSession.__init__() takes 2 positional
+    arguments but 3 were given" on any fresh install, release builds too.
+    shortcut: wraps the client session only, the part Caster uses; drop it
+    once a pyatv release passes private= itself (postlund/pyatv PR 2947).
+    """
+    import inspect
+    import srptools
+    from pyatv.auth import hap_srp
+    from pyatv.protocols.airplay import srp
+    param = inspect.signature(srptools.SRPClientSession).parameters.get(
+        "private")
+    if param is None or param.kind is not param.KEYWORD_ONLY:
+        return
+
+    class _Session(srptools.SRPClientSession):
+        def __init__(self, context, private="", **kwargs):
+            super().__init__(context, private=private, **kwargs)
+
+    for module in (hap_srp, srp):
+        if getattr(module, "SRPClientSession", None) is srptools.SRPClientSession:
+            module.SRPClientSession = _Session
+
+
+try:
+    _srptools_compat()
+except Exception:
+    pass        # a pyatv that moved these modules has its own fix
+
 import caster_extras as ce
 from caster_extras import (
     list_windows,
@@ -373,6 +407,7 @@ def probe_media(url: str) -> dict:
     # instead of believing an answer that told us nothing.
     ct = ""
     head = b""
+    headers = {}
     deadline = time.monotonic() + PROBE_TOTAL_TIMEOUT
     for attempt in range(5):
         remaining = deadline - time.monotonic()
@@ -384,10 +419,11 @@ def probe_media(url: str) -> dict:
                 body = r.read(PROBE_BYTES)
                 body_ct = (r.headers.get("Content-Type")
                            or "").split(";")[0].strip().lower()
+                body_headers = {k.lower(): v for k, v in r.headers.items()}
         except Exception:
-            body, body_ct = b"", ""
+            body, body_ct, body_headers = b"", "", {}
         if len(body) > len(head):
-            head, ct = body, body_ct
+            head, ct, headers = body, body_ct, body_headers
         # Enough bytes to prove a packet stride is enough to decide on, and
         # a URL that really is not MPEG-TS answers in full first time, so
         # this costs one request for everything that is working.
@@ -432,6 +468,15 @@ def probe_media(url: str) -> dict:
     # MPEG-TS over HTTP is a live channel (segmented streams aside);
     # true VOD responses report Content-Length.
     result["is_live"] = mime == "video/mp2t"
+    if is_audio and head:
+        # Internet radio: Icecast and SHOUTcast send icy- headers, and a live
+        # stream has no length to give, while a file answers the Range request
+        # with Content-Range or at least Content-Length. Radio read as a file
+        # ended as "Finished." at its first server drop on AirPlay and was
+        # never covered by Chromecast's live recovery.
+        result["is_live"] = (any(k.startswith("icy-") for k in headers)
+                             or not (headers.get("content-range")
+                                     or headers.get("content-length")))
     if not head and not ct:
         # Every attempt failed, so nothing above was measured -- `mime` is
         # guess_mime()'s reading of the URL, and for an extensionless portal
@@ -2170,6 +2215,10 @@ class MainFrame(wx.Frame):
         self._cast_retry_at = {}
         self._sonos_retry_at = {}
         self._atvs: dict[str, object] = {}
+        #: Each AirPlay runner's resume/seek event, by device label. One
+        #: shared attribute reached only the last room, and a replaced
+        #: runner's teardown cleared the new runner's event.
+        self._air_wakes: dict[str, asyncio.Event] = {}
         self.stream_task: Optional[asyncio.Task] = None
         self._runner_fut: Optional[concurrent.futures.Future] = None
         #: One runner per selected AirPlay receiver.  ``_runner_fut`` remains
@@ -3445,6 +3494,7 @@ class MainFrame(wx.Frame):
         """
         deadline = time.monotonic() + self.LOAD_TIMEOUT
         seen = ""
+        state = None
         while time.monotonic() < deadline:
             status = mc.status
             if status is not None:
@@ -3456,7 +3506,9 @@ class MainFrame(wx.Frame):
                     seen = f"{state}{stale}"
                     trace("cast.state", f"{state} {status.idle_reason or ''}"
                                         f"{' (stale session)' if stale else ''}")
-                if not stale:
+                if stale:
+                    state = None
+                else:
                     if state == "PLAYING":
                         return True
                     if (state == "IDLE" and status.idle_reason
@@ -3464,7 +3516,10 @@ class MainFrame(wx.Frame):
                             not in self.STALE_IDLE_REASONS):
                         return False
             time.sleep(self.LOAD_POLL)
-        return False
+        # A rejected load ends IDLE with a reason. Still buffering its own new
+        # session means it was accepted on a slow source; reloading it with
+        # the other stream type would throw that buffer away.
+        return state == "BUFFERING"
 
     def _make_relay(self, url: str, codecs: Optional[list] = None,
                     live: Optional[bool] = None) -> HlsRelay:
@@ -3761,9 +3816,6 @@ class MainFrame(wx.Frame):
         self._air_pos = 0.0            # position at last play/seek/pause
         self._air_play_t0 = None       # monotonic clock at (re)start
         self._air_state = "stopped"    # "stopped" | "playing" | "paused"
-        self._pending_seek = None
-        self._air_wake = None          # asyncio.Event: resume/seek requested
-        self._air_shutdown = None      # asyncio.Event: stop the runner
 
         async def runner() -> None:
             cancelled = False
@@ -3772,8 +3824,9 @@ class MainFrame(wx.Frame):
             probe_job = None
             wake = asyncio.Event()
             shutdown = asyncio.Event()
-            self._air_wake = wake
-            self._air_shutdown = shutdown
+            self._air_wakes[dev.label] = wake
+            reopen = False
+            quick_ends = 0      # live streams in a row that ended at once
             try:
                 if source is not None:
                     vid = None
@@ -3806,22 +3859,29 @@ class MainFrame(wx.Frame):
                         probe["is_live"] = is_live
                     self._air_kind = ("audio" if probe["is_audio"]
                                       else "video")
-                    self._air_is_live = (bool(probe["is_live"])
-                                         and self._air_kind == "video")
+                    # Radio is live too: it must reopen at the edge when the
+                    # server drops it, not end as "Finished.".
+                    self._air_is_live = bool(probe["is_live"])
 
                 # Stream/restart loop: pause cancels the stream task and waits
                 # on `wake` while KEEPING the RAOP session alive; resume/seek
                 # sets `wake` and the loop reopens the source (with seek).
                 while not shutdown.is_set():
+                    # Resume and seek reopen where the listener is, which
+                    # _air_pos holds; resume used to start a file over.
+                    start = (self._air_pos
+                             if reopen and self._air_seekable() else 0.0)
                     if source is not None:
                         stream = await self._raop_source(
-                            source.url, None, dev.label)
+                            source.url, None, dev.label, start)
                     else:
-                        stream = await self._raop_source(url, vid, dev.label)
+                        stream = await self._raop_source(
+                            url, vid, dev.label, start)
                     if self._air_play_t0 is None:
                         self._air_play_t0 = time.monotonic()
                     self._air_state = "playing"
                     wake.clear()
+                    started = time.monotonic()
                     trace("air.stream.start", dev.name)
                     self._ui(self.set_status, f"Streaming to {dev.name}...")
                     stream_task = asyncio.create_task(
@@ -3856,17 +3916,20 @@ class MainFrame(wx.Frame):
                             break
                         if wake.is_set():
                             wake.clear()
+                            reopen = True
                             continue   # resume or seek: reopen the source
                         if self._air_state == "paused":
                             # Pause killed the source; wait for resume/seek
                             # to set wake, then reopen on the same session.
                             await wake.wait()
                             wake.clear()
+                            reopen = True
                             continue
                         if self._stop_flag or shutdown.is_set():
                             break       # stop() already said "Stopped."
-                        if (self._air_is_live
-                                and self._air_kind in ("video", "live")):
+                        quick_ends = (quick_ends + 1
+                                      if time.monotonic() - started < 5 else 0)
+                        if self._air_is_live and quick_ends < 5:
                             # Live ffmpeg pipe: the source dropped (they do,
                             # every ten to twenty seconds) and ffmpeg exited
                             # -- there are no reconnect flags any more
@@ -3878,8 +3941,17 @@ class MainFrame(wx.Frame):
                             # respawn ffmpeg in a tight loop.
                             await asyncio.sleep(1)
                             continue
+                        if self._air_is_live and stream_error is None:
+                            # Five reopens that each ended within seconds is
+                            # a source or receiver that fails, not a drop;
+                            # looping on it every second said nothing.
+                            stream_error = RuntimeError(
+                                "the live stream keeps ending")
                         pipe = self._air_ffmpeg_procs.get(dev.label)
-                        exit_code = pipe.poll() if pipe is not None else None
+                        # stdout closes a moment before ffmpeg exits, so a
+                        # bare poll() read a failure as None: "Finished.".
+                        exit_code = (await asyncio.to_thread(_exit_code, pipe)
+                                     if pipe is not None else None)
                         if stream_error is None and exit_code not in (None, 0):
                             stream_error = RuntimeError(
                                 "ffmpeg could not read the source "
@@ -3923,11 +3995,14 @@ class MainFrame(wx.Frame):
                         pass
                 if self._atvs.get(dev.label) is atv:
                     self._atvs.pop(dev.label, None)
+                if self._air_wakes.get(dev.label) is wake:
+                    self._air_wakes.pop(dev.label, None)
                 if self.atv is atv:
-                    self.atv = None
-                    self._air_state = "stopped"
-                    self._air_wake = None
-                    self._air_shutdown = None
+                    # Another room, or the runner that replaced this one,
+                    # keeps the transport controls.
+                    self.atv = next(iter(self._atvs.values()), None)
+                    if self.atv is None:
+                        self._air_state = "stopped"
                 if probe_job is not None:
                     if not probe_job.done():
                         probe_job.cancel()
@@ -3936,7 +4011,9 @@ class MainFrame(wx.Frame):
                             probe_job.result()
                         except (asyncio.CancelledError, Exception):
                             pass
-                if cancelled:
+                if cancelled and self._stop_flag:
+                    # Replaced by a new play, not stopped: saying "Stopped."
+                    # would talk over the new stream starting.
                     self._ui(lambda: self.set_status("Stopped."))
 
         self._air_runner_futs = [fut for fut in self._air_runner_futs
@@ -3946,8 +4023,8 @@ class MainFrame(wx.Frame):
         self.set_status(f"Starting to {dev.name}...")
 
     async def _raop_source(self, url: str, vid: Optional[str],
-                           owner: Optional[str] = None):
-        """Open an audio source for RAOP at the current seek position.
+                           owner: Optional[str] = None, start: float = 0.0):
+        """Open an audio source for RAOP, `start` seconds in.
 
         Audio URLs stream directly (RAOP decodes them). Everything else
         (YouTube, IPTV TS, provider VOD, screen/app capture) is piped
@@ -3985,7 +4062,8 @@ class MainFrame(wx.Frame):
         # FLAC, MP3 and Vorbis, and on this pyatv/miniaudio pair fails to open
         # any HTTP source at all (DecodeError -17 on a plain WAV from
         # FileServer, announced as "Finished." after 3.8 s).
-        self._ui(self.set_status, "Extracting audio...")
+        # Not spoken: a live source reopens every ten to twenty seconds.
+        self._ui(self.set_status, "Extracting audio...", speak=False)
         trace("air.ffmpeg.spawn")
         ffmpeg = _find_ffmpeg()
         cmd = [ffmpeg, "-hide_banner", "-loglevel", "error"]
@@ -4014,9 +4092,9 @@ class MainFrame(wx.Frame):
             "-analyzeduration", "1000000",
             "-probesize", "1000000",
         ]
-        if self._pending_seek:
+        if start:
             # Input seeking: fast, lands on a keyframe close to the target.
-            cmd += ["-ss", str(max(self._pending_seek - 2.0, 0.0))]
+            cmd += ["-ss", str(max(start - 2.0, 0.0))]
         cmd += [
             # +nobuffer and low_delay stop the demuxer holding packets back;
             # +genpts fills in timestamps the source omits.
@@ -4051,9 +4129,6 @@ class MainFrame(wx.Frame):
             self._ffmpeg_proc = proc
         else:
             self._air_ffmpeg_procs[owner] = proc
-        if self._pending_seek:
-            self._air_pos = self._pending_seek
-            self._pending_seek = None
         reader = SeekablePipeReader(proc.stdout.read1, proc.stdout.close)
         # pyatv parses the header on the event loop thread; have it waiting
         # in memory so that parse never blocks the loop on ffmpeg.
@@ -4555,20 +4630,43 @@ class MainFrame(wx.Frame):
         self.set_status("Stopped.")
         self._reset_sliders()
 
+    def _all_casts(self) -> list:
+        """Every connected Chromecast: self.cast holds only the last one."""
+        casts = list(self._casts.values())
+        if self.cast is not None and self.cast not in casts:
+            casts.append(self.cast)
+        return casts
+
+    def _cast_command(self, command, done: str) -> None:
+        """Run a media command on every Chromecast, off the UI thread.
+
+        pychromecast's pause, play and seek wait up to ten seconds for the
+        receiver's reply. On the UI thread that froze the window, and the
+        screen reader with it, whenever a TV was slow to answer.
+        """
+        casts = self._all_casts()
+
+        def worker() -> None:
+            error = None
+            for cast in casts:
+                try:
+                    command(cast.media_controller)
+                except Exception as exc:
+                    error = exc
+            self._ui(self.set_status, f"Error: {error}" if error else done)
+        threading.Thread(target=worker, daemon=True,
+                         name="cast-command").start()
+
     def toggle_pause(self) -> None:
         if self.cast:
-            try:
-                mc = self.cast.media_controller
-                if mc.status.player_state == "PLAYING":
-                    mc.pause()
-                    self.btn_playpause.SetLabel("&Resume")
-                    self.set_status("Paused.")
-                else:
-                    mc.play()
-                    self.btn_playpause.SetLabel("Pa&use")
-                    self.set_status("Playing.")
-            except Exception as exc:
-                self.set_status(f"Error: {exc}")
+            status = self.cast.media_controller.status
+            if status is not None and status.player_state in ("PLAYING",
+                                                              "BUFFERING"):
+                self._cast_command(lambda mc: mc.pause(), "Paused.")
+                self.btn_playpause.SetLabel("&Resume")
+            else:
+                self._cast_command(lambda mc: mc.play(), "Playing.")
+                self.btn_playpause.SetLabel("Pa&use")
             return
         if self.atv:
             self._airplay_pause()
@@ -4604,6 +4702,9 @@ class MainFrame(wx.Frame):
                 self._air_pos += time.monotonic() - self._air_play_t0
                 self._air_play_t0 = None
             self._kill_ffmpeg()
+            # Every room's pipe: each runner then waits on its own event.
+            for owner in list(self._air_ffmpeg_procs):
+                self._kill_ffmpeg(owner)
             # Cancel the stream task so that direct-audio URLs and live
             # capture sources (which have no ffmpeg to kill) also stop.
             task = self.stream_task
@@ -4611,32 +4712,38 @@ class MainFrame(wx.Frame):
                 self.loop_thread.submit(self._cancel_stream(task))
             self.btn_playpause.SetLabel("&Resume")
             self.set_status("Paused.")
-        elif self._air_state == "paused" and self._air_wake:
+        elif self._air_state == "paused" and self._air_wakes:
             self._air_state = "playing"
             self._air_play_t0 = time.monotonic()
-            self.loop_thread.submit(self._set_event(self._air_wake))
+            self._air_wake_all()
             self.btn_playpause.SetLabel("Pa&use")
             self.set_status("Playing.")
 
+    def _air_wake_all(self) -> None:
+        """Wake every AirPlay runner to reopen its source at _air_pos."""
+        for wake in list(self._air_wakes.values()):
+            self.loop_thread.submit(self._set_event(wake))
+
+    def _air_seekable(self) -> bool:
+        # Every AirPlay source goes through ffmpeg, so any finite one seeks.
+        return (not self._air_is_live
+                and self._air_kind in ("video", "youtube", "audio"))
+
     def seek_relative(self, seconds: int) -> None:
         if self.cast:
-            try:
-                mc = self.cast.media_controller
-                cur = mc.status.current_time
-                if cur is None:
-                    self.set_status("Stream not seekable.")
-                    return
-                dur = mc.status.duration or 0
-                target = max(0, min(cur + seconds, dur - 1 if dur else cur + seconds))
-                mc.seek(target)
-                self.set_status(f"{int(target)}s.")
-            except Exception as exc:
-                self.set_status(f"Seek error: {exc}")
-            return
-        if self.atv and self._air_kind in ("video", "youtube"):
-            if self._air_is_live:
-                self.set_status("Live: no seek.")
+            status = self.cast.media_controller.status
+            cur = getattr(status, "current_time", None)
+            if cur is None:
+                self.set_status("Stream not seekable.")
                 return
+            dur = status.duration or 0
+            target = max(0, min(cur + seconds, dur - 1 if dur else cur + seconds))
+            self._cast_command(lambda mc: mc.seek(target), f"{int(target)}s.")
+            return
+        if self.atv and self._air_is_live:
+            self.set_status("Live: no seek.")
+            return
+        if self.atv and self._air_seekable():
             cur = self._air_current_position()
             target = max(0.0, cur + seconds)
             if self._air_duration:
@@ -4649,14 +4756,12 @@ class MainFrame(wx.Frame):
         self.set_status("Nothing playing.")
 
     def _air_seek(self, target: float) -> None:
-        self._pending_seek = target
         self._air_pos = target
         self._air_play_t0 = time.monotonic()
         self._air_state = "playing"
-        if self._air_wake:
-            # Wake the runner: it cancels the stream and reopens the source
-            # at the new position on the same RAOP session.
-            self.loop_thread.submit(self._set_event(self._air_wake))
+        # Wake the runners: each cancels its stream and reopens the source
+        # at the new position on the same RAOP session.
+        self._air_wake_all()
         self.set_status(f"{int(target)}s.")
 
     @staticmethod
@@ -4701,9 +4806,7 @@ class MainFrame(wx.Frame):
             self.settings.set("volume", level)
         # Every connected receiver, not only the last one to connect: self.cast
         # and self.atv hold one each, so a multi-room cast changed one room.
-        casts = list(self._casts.values())
-        if self.cast is not None and self.cast not in casts:
-            casts.append(self.cast)
+        casts = self._all_casts()
         atvs = list(self._atvs.values())
         if self.atv is not None and self.atv not in atvs:
             atvs.append(self.atv)
@@ -4842,13 +4945,9 @@ class MainFrame(wx.Frame):
 
     def _seek_slider(self, value: int) -> None:
         if self.cast:
-            try:
-                self.cast.media_controller.seek(float(value))
-                self.set_status(f"{value}s.")
-            except Exception as exc:
-                self.set_status(f"Seek error: {exc}")
+            self._cast_command(lambda mc: mc.seek(float(value)), f"{value}s.")
             return
-        if self.atv and self._air_kind in ("video", "youtube") and not self._air_is_live:
+        if self.atv and self._air_seekable():
             self._air_seek(float(value))
 
     # ---------- status polling ----------
@@ -4856,7 +4955,7 @@ class MainFrame(wx.Frame):
     def _on_status_timer(self, event) -> None:
         if self.atv and self._air_state != "stopped":
             # AirPlay: local position tracking, ffmpeg-driven sources only.
-            if self._air_kind in ("video", "youtube") and not self._air_is_live:
+            if self._air_seekable():
                 cur = int(self._air_current_position())
                 dur = int(self._air_duration) if self._air_duration else 0
                 self._updating_slider = True
@@ -5139,6 +5238,14 @@ async def _close_atv(atv) -> None:
         await asyncio.gather(*atv.close())
     except Exception:
         pass
+
+
+def _exit_code(proc, timeout: float = 2.0) -> Optional[int]:
+    """The process's exit code, waiting briefly for it; None if still running."""
+    try:
+        return proc.wait(timeout)
+    except subprocess.TimeoutExpired:
+        return None
 
 
 async def _set_atv_volume(atv, level: float) -> None:

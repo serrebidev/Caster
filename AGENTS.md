@@ -942,8 +942,9 @@ core. Big Bang's GOP reached 9.8s during priming, so it is always re-encoded.
 
 ## Editing traps
 
-- Working tree is LF, git autocrlf is on. Patch scripts must pass `newline=""` on read AND
-  write or the whole file shows as changed.
+- Index is LF but the Windows working tree is CRLF (autocrlf on; `git ls-files --eol` says
+  `i/lf w/crlf`). Patch scripts must pass `newline=""` on read AND write and match `\r\n`,
+  or use the Edit tool.
 - ffmpeg on this box: ddagrab hangs, qsv and amf are dead. gdigrab needs the `hwnd=` form
   for a window. Binary can be `ffmpeg.EXE` — match case-insensitively.
 - Bash heredocs eat backslashes: `\n` inside one becomes a real newline. Use the Write tool
@@ -974,6 +975,32 @@ session so the next cast starts re-encoding. `_probe_codecs` runs beside
 old 31.3s, new 12.4-16.4s to ready; codec wait 2.3s -> 0.6s.
 What is left is the startup cushion itself (`hls_start_seconds`), which is
 real time by nature: a live source cannot be buffered faster than it airs.
+
+## Audit 2026-12-07: AirPlay and Cast transport
+
+- srptools 2.0.0 (2026-10-26) made `SRPClientSession(private=...)` keyword-only;
+  pyatv 0.18.0 passes it positionally, so EVERY AirPlay stream on a fresh install
+  (all runner-built releases) died with "takes 2 positional arguments but 3 were
+  given". This box had 1.0.1 and never saw it. `_srptools_compat()` wraps the
+  client session until a pyatv release carries postlund/pyatv PR 2947. Check
+  dependency breakage on a FRESH venv (the Mac), not this box's old site-packages.
+- AirPlay resume re-opened a file at 0:00: nothing told ffmpeg where to start.
+  Runners now reopen at `_air_pos` (`_raop_source(start=)`) after a wake.
+- Each runner registers its wake in `_air_wakes[label]` and removes only its own.
+  One shared `_air_wake` reached only the last room, and a replaced runner's
+  teardown cleared the NEW runner's event, killing resume and seek after any
+  stream change. A replaced runner no longer says "Stopped." over the new one.
+- pychromecast pause/play/seek wait up to 10 s for the reply. `_cast_command`
+  runs them on a thread, on every cast in `_casts`.
+- `probe_media` calls audio live when it has icy- headers or no Content-Length
+  and no Content-Range. Radio then restarts at the edge on AirPlay instead of
+  "Finished." at the first drop, loads LIVE on Cast and gets live recovery.
+  Five live reopens in a row that each end within 5 s are reported as an error.
+- `_await_playing` accepts a load still BUFFERING its own new session at the
+  deadline instead of reloading it with the other stream type.
+- GUI test on the Mac (serrebi@100.65.126.126, ssh launch shows windows): venv
+  `uv venv -p 3.14` + requirements, then a driver that clicks the real buttons
+  against R&B Room (AirPlay) and RB Room (Cast). 19/19 on 2026-12-07.
 
 ## Agent skills
 

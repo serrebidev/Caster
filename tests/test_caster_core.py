@@ -2548,3 +2548,121 @@ def test_stop_ends_the_media_and_disconnects(frame, monkeypatch):
     frame._casts = {"RB Room (Cast)": _Pychromecast14Cast(log)}
     frame.stop_silent()
     assert log == [("stop", 3), ("disconnect", 3)]
+
+
+def test_pyatv_srp_client_session_works_with_the_installed_srptools():
+    """srptools 2.0 made `private` keyword-only and pyatv 0.18.0 passes it
+    positionally, which killed every AirPlay stream on a fresh install."""
+    from pyatv.auth import hap_srp
+    from pyatv.protocols.airplay import srp
+    from srptools import SRPContext
+    for module in (srp, hap_srp):
+        module.SRPClientSession(SRPContext("user", "pass"), "ab12")
+
+
+class _HeaderResponse(_FakeResponse):
+    def __init__(self, body, headers):
+        super().__init__(body)
+        self.headers = headers
+
+
+@pytest.mark.parametrize(("headers", "live"), [
+    ({"Content-Type": "audio/mpeg", "icy-name": "Station"}, True),
+    ({"Content-Type": "audio/mpeg"}, True),                # endless, no length
+    ({"Content-Type": "audio/mpeg", "Content-Range": "bytes 0-2047/99999",
+      "Content-Length": "2048"}, False),
+    ({"Content-Type": "audio/mpeg", "Content-Length": "99999"}, False),
+])
+def test_probe_media_tells_radio_from_an_audio_file(monkeypatch, headers, live):
+    """Radio read as a file ended at its first drop on AirPlay."""
+    body = b"ID3" + bytes(2045)
+    monkeypatch.setattr(caster.urllib.request, "urlopen",
+                        lambda *a, **k: _HeaderResponse(body, headers))
+    info = probe_media("http://example.invalid/stream")
+    assert info["is_audio"] is True
+    assert info["is_live"] is live
+
+
+def test_raop_source_opens_at_the_requested_position(frame, monkeypatch):
+    """Resume and seek reopen ffmpeg where the listener is, not at 0:00."""
+    commands = []
+
+    def spawn(cmd, **_kwargs):
+        commands.append(cmd)
+        return types.SimpleNamespace(
+            stdout=io.BufferedReader(io.BytesIO(b"fLaC" + bytes(60))))
+    monkeypatch.setattr(caster, "_find_ffmpeg", lambda: "ffmpeg")
+    monkeypatch.setattr(caster.subprocess, "Popen", spawn)
+    frame._air_is_live = False
+    frame._ui = lambda *args, **kwargs: None
+    asyncio.run(frame._raop_source("C:/m/song.mp3", None, "R (AirPlay)", 30.0))
+    asyncio.run(frame._raop_source("C:/m/song.mp3", None, "R (AirPlay)"))
+    assert commands[0][commands[0].index("-ss") + 1] == "28.0"
+    assert "-ss" not in commands[1]
+
+
+def test_airplay_pause_and_resume_reach_every_room(frame):
+    class Proc:
+        returncode = None
+        kills = 0
+
+        def kill(self):
+            self.kills += 1
+
+    procs = {"A (AirPlay)": Proc(), "B (AirPlay)": Proc()}
+    woken = []
+    frame._air_ffmpeg_procs = dict(procs)
+    frame._ffmpeg_proc = None
+    frame._air_wakes = {"A (AirPlay)": "wake-a", "B (AirPlay)": "wake-b"}
+    frame._air_state, frame._air_pos, frame._air_play_t0 = "playing", 0.0, None
+    frame.stream_task = None
+    frame.btn_playpause = types.SimpleNamespace(SetLabel=lambda s: None)
+    frame.set_status = lambda *a, **k: None
+    frame._set_event = lambda ev: ev
+    frame.loop_thread = types.SimpleNamespace(submit=woken.append)
+    frame._airplay_pause()
+    assert [p.kills for p in procs.values()] == [1, 1]
+    assert frame._air_state == "paused"
+    frame._airplay_pause()
+    assert woken == ["wake-a", "wake-b"]
+    assert frame._air_state == "playing"
+
+
+@pytest.mark.parametrize(("kind", "live", "seekable"), [
+    ("audio", False, True), ("video", False, True), ("youtube", False, True),
+    ("audio", True, False), ("live", True, False),
+])
+def test_airplay_seeks_only_finite_sources(frame, kind, live, seekable):
+    frame._air_kind, frame._air_is_live = kind, live
+    assert frame._air_seekable() is seekable
+
+
+def test_a_load_still_buffering_its_new_session_is_accepted(frame, fake_status,
+                                                            monkeypatch):
+    """A slow source must not be reloaded with the other stream type."""
+    monkeypatch.setattr(MainFrame, "LOAD_TIMEOUT", 0.05)
+    monkeypatch.setattr(MainFrame, "LOAD_POLL", 0.01)
+    mc = types.SimpleNamespace(status=fake_status("BUFFERING", session=2))
+    assert frame._await_playing(mc, previous_session=1) is True
+    mc.status = fake_status("BUFFERING", session=1)     # still the old session
+    assert frame._await_playing(mc, previous_session=1) is False
+
+
+def test_cast_transport_runs_off_the_ui_thread_on_every_receiver(frame):
+    """pause() waits for the receiver's reply; never on the UI thread."""
+    calls, said = [], []
+    ui_thread = threading.get_ident()
+
+    def cast(name):
+        return types.SimpleNamespace(media_controller=types.SimpleNamespace(
+            pause=lambda: calls.append((name, threading.get_ident()))))
+
+    frame._casts = {"A": cast("A"), "B": cast("B")}
+    frame._ui = lambda fn, *a, **k: said.append(a)
+    frame._cast_command(lambda mc: mc.pause(), "Paused.")
+    deadline = time.monotonic() + 2
+    while not said and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert sorted(name for name, _ in calls) == ["A", "B"]
+    assert all(ident != ui_thread for _, ident in calls)
+    assert said == [("Paused.",)]

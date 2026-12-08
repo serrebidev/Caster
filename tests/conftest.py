@@ -82,6 +82,7 @@ def frame():
     obj._atvs = {}
     obj._air_runner_futs = []
     obj._air_ffmpeg_procs = {}
+    obj._air_wakes = {}
     obj._relay = None
     obj._cast_zc = None
     return obj
