@@ -110,6 +110,13 @@ def main() -> None:
     # Use Python's native copy instead of relying on a Unix-style ``cp``
     # executable being installed on a Windows build machine.
     shutil.copy2(ff[0], os.path.join(ROOT, "dist", "Caster", "ffmpeg.exe"))
+    # The pinned GPL build staged by cloud-release.yml carries its
+    # licence beside the exe; ship it. A local ffmpeg with no licence
+    # file beside it still builds (recovery path).
+    licence = os.path.join(os.path.dirname(ff[0]), "ffmpeg-LICENSE.txt")
+    if os.path.isfile(licence):
+        shutil.copy2(licence, os.path.join(
+            ROOT, "dist", "Caster", "ffmpeg-LICENSE.txt"))
 
     # Zip the portable folder.
     zp = os.path.join(ROOT, "dist", "Caster-portable.zip")

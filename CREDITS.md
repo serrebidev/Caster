@@ -4,7 +4,7 @@ Caster exists because casting TO devices is easy and casting FROM your PC is mou
 
 Third-party projects it uses:
 
-- ffmpeg (ships beside the executable; also needs to be on PATH for some targets).
+- ffmpeg (the pinned BtbN GPL static build ships beside the Windows executable with `ffmpeg-LICENSE.txt`; macOS and Linux use the system ffmpeg).
 - Chromecast, AirPlay (RAOP), UPnP/DLNA, Sonos, Roku, and Kodi are upstream casting protocols and devices, not code from this project.
 
 Questions and bug reports are welcome in the [SerrebiProjects Telegram group](https://t.me/SerrebiProjects). More serrebi projects: [projects.serrebiradio.com](https://projects.serrebiradio.com).

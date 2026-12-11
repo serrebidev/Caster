@@ -38,7 +38,7 @@ never terminate a user's running Caster processes.
 Recovery only: a local `py release.py patch` does every platform. Windows builds locally; then `tools/release_other_platforms.py` dispatches `.github/workflows/macos-release.yml` (macOS on a GitHub runner), builds Linux over `ssh wsl-build` (local WSL Ubuntu, Docker) with `tools/build_linux_remote.sh` (throwaway ubuntu:24.04 container, launch check; `LINUX_BUILD_HOST` overrides), uploads it and waits for the macOS asset. If that half fails after publishing, rerun `python tools/release_other_platforms.py vX.Y.Z`. Never use cloud-release.yml from this host.
 Publish every release with `.github/workflows/cloud-release.yml`, from any machine. It builds every platform on
 GitHub runners. Windows runs the same `release.py` (bump input: patch/minor/major;
-real ffmpeg.exe from Chocolatey put first on PATH, never the choco shim). macOS
+pinned BtbN GPL static ffmpeg.exe, sha256-checked, put first on PATH; choco/gyan.dev dropped 2026-12-11 after gyan 503s to GitHub runners). macOS
 (`Caster-macos.zip`) and Linux (`Caster-linux-x86_64.tar.gz`) then build the tag with
 `build.sh` and attach. `gh workflow run cloud-release.yml -f dry_run=true` builds all
 three as artifacts, publishes nothing; `-f dry_run=false -f bump=patch` is real.
@@ -53,7 +53,7 @@ NotImplementedError at startup). Test Linux over `ssh wsl-build`
 release.py refuses dirty tree. Deps in requirements.txt. soco optional — without it every
 other protocol still works, Sonos just never appears.
 
-Build output `dist/Caster/`. ffmpeg.exe copied beside exe, 96 MB. Zip ~92 MB, 1588 files.
+Build output `dist/Caster/`. ffmpeg.exe copied beside exe with `ffmpeg-LICENSE.txt`, 172 MB (BtbN static, was 111 MB gyan; shared exe+DLLs would be 196 MB). Windows CI smokes it before packaging: capture devices/filters, the h264 probe chain, real libx264+AAC HLS and FLAC encodes.
 
 ## Files
 
