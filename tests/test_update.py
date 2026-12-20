@@ -198,3 +198,7 @@ def test_real_powershell_installs_nested_payload_with_literal_paths(tmp_path, mo
     assert (app / "restarted.txt").exists()
     assert not archive.exists()
     assert not script.parent.exists()
+
+
+def test_a_source_run_is_not_a_store_copy():
+    assert update.store_app_id() == ""

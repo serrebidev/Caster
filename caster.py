@@ -2511,6 +2511,10 @@ class MainFrame(wx.Frame):
 
     def check_for_updates(self) -> None:
         """Check GitHub Releases without holding the wx event loop."""
+        if caster_update.store_app_id():
+            self.set_status("The Microsoft Store updates this copy. Opening it.")
+            os.startfile(caster_update.STORE_UPDATES_URL)
+            return
         self.set_status("Checking for updates...", speak=False)
 
         def worker() -> None:
