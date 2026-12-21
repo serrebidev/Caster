@@ -24,6 +24,11 @@ a = Analysis(
         "caster_config",
         "caster_devices",
         "caster_ui",
+        "sni_tray",
+        # The Linux tray imports dbus_next inside its worker thread.
+        "dbus_next",
+        "dbus_next.aio",
+        "dbus_next.service",
         "wx.adv",
         # Sonos; optional at runtime, but bundle it when it is installed.
         "soco",

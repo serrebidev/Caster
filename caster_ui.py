@@ -256,18 +256,74 @@ class TrayIcon(wx.adv.TaskBarIcon):
         super().__init__()
         self.frame = frame
         self.actions = actions      # [(label, callable), ...]
-        # wxPython moved TaskBarIcon.SetIcon from wx.Icon to wx.BitmapBundle
-        # partway through 4.x, and which one it wants decides whether there
-        # is a tray icon at all -- so try both rather than pick.
-        bitmap = wx.ArtProvider.GetBitmap(wx.ART_INFORMATION, wx.ART_OTHER,
-                                          wx.Size(16, 16))
-        for candidate in (bitmap, wx.Icon(bitmap)):
-            try:
-                self.SetIcon(candidate, "Caster")
-                break
-            except Exception:
-                continue
+        self._sni = self._start_sni() if sys.platform.startswith("linux") else None
+        if self._sni is None:
+            # wxPython moved TaskBarIcon.SetIcon from wx.Icon to wx.BitmapBundle
+            # partway through 4.x, and which one it wants decides whether there
+            # is a tray icon at all -- so try both rather than pick.
+            bitmap = wx.ArtProvider.GetBitmap(wx.ART_INFORMATION, wx.ART_OTHER,
+                                              wx.Size(16, 16))
+            for candidate in (bitmap, wx.Icon(bitmap)):
+                try:
+                    self.SetIcon(candidate, "Caster")
+                    break
+                except Exception:
+                    continue
         self.Bind(wx.adv.EVT_TASKBAR_LEFT_DCLICK, lambda e: self.restore())
+
+    def _start_sni(self):
+        # Linux: a StatusNotifierItem instead of the wx GtkStatusIcon,
+        # which panels expose to screen readers as a nameless icon with
+        # no action (see sni_tray.py). None leaves the wx icon as fallback.
+        try:
+            from sni_tray import SniTray, argb_pixmap
+        except Exception:
+            return None
+        image = wx.ArtProvider.GetBitmap(
+            wx.ART_INFORMATION, wx.ART_OTHER, wx.Size(16, 16)).ConvertToImage()
+        pixmap = argb_pixmap(
+            image.GetWidth(), image.GetHeight(), image.GetData(),
+            image.GetAlpha() if image.HasAlpha() else None)
+        sni = SniTray(
+            app_id="caster",
+            title="Caster",
+            tooltip="Caster",
+            icon_pixmaps=[pixmap],
+            menu_provider=self._sni_menu,
+            on_activate=self.restore,
+            on_select=self._sni_select,
+            post=wx.CallAfter,
+        )
+        return sni if sni.start() else None
+
+    def _sni_menu(self):
+        items = []
+        for index, (label, _handler) in enumerate(self.actions):
+            if label == "-":
+                items.append({"type": "separator"})
+            else:
+                items.append({"key": f"action:{index}",
+                              "label": label.replace("&", "")})
+        return items
+
+    def _sni_select(self, key):
+        if key.startswith("action:"):
+            _label, handler = self.actions[int(key.split(":", 1)[1])]
+            if handler is not None:
+                handler()
+
+    def is_available(self):
+        if self._sni is not None:
+            return self._sni.is_available()
+        return self.IsIconInstalled()
+
+    def dispose(self):
+        if self._sni is not None:
+            self._sni.dispose()
+            self._sni = None
+        else:
+            self.RemoveIcon()
+        self.Destroy()
 
     def CreatePopupMenu(self):
         menu = wx.Menu()

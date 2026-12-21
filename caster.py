@@ -5203,8 +5203,7 @@ class MainFrame(wx.Frame):
             self.status_timer.Stop()
             self.watchdog_timer.Stop()
             if self._tray:
-                self._tray.RemoveIcon()
-                self._tray.Destroy()
+                self._tray.dispose()
                 self._tray = None
         except Exception:
             pass
