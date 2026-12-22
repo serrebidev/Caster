@@ -30,6 +30,7 @@ import uuid
 
 from caster_metadata import didl_metadata_fields, xml_text
 
+import caster_linux as cl
 from caster_extras import mdns_host, ssdp_sockets
 
 # ---------------------------------------------------------------------------
@@ -92,6 +93,11 @@ def sonos_discover(timeout: int = 5, seed_ips: list | None = None) -> list:
             return device.visible_zones or {device}
         except Exception:
             return set()
+
+    if cl.IS_LINUX:
+        # SoCo listens on any port, where a firewall drops the answers.
+        seeds += {urllib.parse.urlsplit(found).hostname for found in _ssdp_search(
+            "urn:schemas-upnp-org:device:ZonePlayer:1", 2)} - {None, *seeds}
 
     zones = set()
     # The multicast sweep and each seed are independent waits, and a seed

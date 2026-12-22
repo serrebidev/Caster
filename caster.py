@@ -45,6 +45,7 @@ import pychromecast
 import pyatv
 import zeroconf
 from pyatv.const import PairingRequirement, Protocol
+from pyatv.storage.file_storage import FileStorage
 from pychromecast.const import CAST_TYPE_CHROMECAST
 from pychromecast.controllers.media import METADATA_TYPE_MUSICTRACK
 from pychromecast.controllers.youtube import YouTubeController
@@ -90,6 +91,7 @@ except Exception:
     pass        # a pyatv that moved these modules has its own fix
 
 import caster_extras as ce
+import caster_linux
 from caster_extras import (
     list_windows,
     window_pid,
@@ -143,6 +145,7 @@ from caster_devices import (
 )
 from caster_radio import radio_candidate, read_station_metadata
 from caster_ui import (
+    CastDialog,
     HotkeyManager,
     NvdaSpeaker,
     SettingsDialog,
@@ -152,7 +155,8 @@ from caster_ui import (
 import caster_update
 
 APP_TITLE = "Caster"
-CAPTURE_WINDOWS_ONLY = "Screen, window and system audio casting need Windows."
+CAN_CAPTURE = sys.platform == "win32" or caster_linux.IS_LINUX
+CAPTURE_UNSUPPORTED = "Screen, window and system audio casting need Windows or Linux."
 APP_VERSION = "0.5.38"
 
 #: Diagnostic timeline, off unless CASTER_TRACE names a file. Buffering is a
@@ -503,7 +507,7 @@ def _no_window_kwargs() -> dict:
             "startupinfo": si,
             "creationflags": _no_window_creationflags(),
         }
-    return {}
+    return {"env": caster_linux.child_env()} if caster_linux.IS_LINUX else {}
 
 
 def _find_ffmpeg() -> str:
@@ -994,8 +998,7 @@ class HlsRelay:
             # ThreadingHTTPServer + HTTP/1.1 keep-alive: the receiver reuses
             # one connection for playlist polls and segment fetches instead of
             # a new TCP handshake per request (visible as mid-playback stalls).
-            self.httpd = http.server.ThreadingHTTPServer(("0.0.0.0", 0),
-                                                         handler)
+            self.httpd = ce.http_server(handler)
             self.httpd.relay = self
             self.port = self.httpd.server_address[1]
             threading.Thread(target=self.httpd.serve_forever, daemon=True,
@@ -2101,6 +2104,32 @@ class HlsFileHandler(http.server.SimpleHTTPRequestHandler):
         pass  # keep console quiet
 
 
+def airplay_hosts(zc) -> list:
+    """The IPv4 addresses of everything that offers AirPlay."""
+    kinds = ["_raop._tcp.local.", "_airplay._tcp.local."]
+    names: set = set()
+
+    def seen(zeroconf, service_type, name, state_change):
+        names.add((service_type, name))
+
+    def resolve(service):
+        try:
+            return zc.get_service_info(*service, 2000)
+        except Exception:
+            return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        known = [pool.submit(caster_linux.avahi_services, kind, DISCOVER_SECONDS)
+                 for kind in kinds]
+        browser = zeroconf.ServiceBrowser(zc, kinds, handlers=[seen])
+        time.sleep(DISCOVER_SECONDS)
+        browser.cancel()
+        infos = [info for found in known for info in found.result()]
+        infos += pool.map(resolve, list(names))
+    hosts = {mdns_host(info) for info in infos if info}
+    return sorted(host for host in hosts if host and ":" not in host)
+
+
 class LoopThread(threading.Thread):
     """Daemon thread owning the asyncio loop for pyatv."""
 
@@ -2193,7 +2222,7 @@ class Device:
 
 
 class MainFrame(wx.Frame):
-    def __init__(self) -> None:
+    def __init__(self, show: bool = True) -> None:
         super().__init__(None, title=APP_TITLE, size=(560, 480))
         self.loop_thread = LoopThread()
         self.loop_thread.start()
@@ -2251,6 +2280,7 @@ class MainFrame(wx.Frame):
         #: stale and stand down. See _musiccast_prepare.
         self._mc_epoch = 0
         self._tray = None
+        self._cast_dialog = None
 
         self.settings = Settings()
         self._install_grabber_cache()
@@ -2269,12 +2299,13 @@ class MainFrame(wx.Frame):
         self.watchdog_timer.Start(15000)
 
         self.hotkeys = HotkeyManager(self, self._on_hotkey_action)
-        if self.settings["global_hotkeys"]:
+        if self.settings["global_hotkeys"] and sys.platform == "win32":
             self._report_lost_hotkeys(self.hotkeys.register_all())
 
         self.vol_slider.SetValue(int(self.settings["volume"]))
-        self.Show()
-        if self.settings["discover_on_launch"]:
+        if show:
+            self.Show()
+        if show and self.settings["discover_on_launch"]:
             self.discover()
 
     # ---------- UI ----------
@@ -2359,10 +2390,10 @@ class MainFrame(wx.Frame):
             wx.ID_ANY, "Cast system &audio\tCtrl+Shift+A",
             "System sound only, lowest delay")
         self.mi_audio_id = mi_audio.GetId()
-        if sys.platform != "win32":
+        if not CAN_CAPTURE:
             for item in (mi_screen, mi_window, mi_audio):
                 item.Enable(False)
-                item.SetHelp(CAPTURE_WINDOWS_ONLY)
+                item.SetHelp(CAPTURE_UNSUPPORTED)
         m.AppendSeparator()
         mi_file = m.Append(wx.ID_ANY, "&Open file...\tCtrl+O",
                            "Cast a local file")
@@ -2505,8 +2536,9 @@ class MainFrame(wx.Frame):
             "Ctrl+B save the URL as a favourite\n"
             "Ctrl+Shift+C copy the stream address\n"
             "Ctrl+M mute\n"
-            "Space ticks a device for multi-room\n\n"
-            "Anywhere in Windows:\n" + HotkeyManager.describe(),
+            "Space ticks a device for multi-room"
+            + ("\n\nAnywhere in Windows:\n" + HotkeyManager.describe()
+               if sys.platform == "win32" else ""),
             "Keyboard shortcuts", wx.ICON_INFORMATION)
 
     def check_for_updates(self) -> None:
@@ -2659,9 +2691,11 @@ class MainFrame(wx.Frame):
         pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=8, thread_name_prefix="cast-resolve")
 
-        def resolve(type_: str, name: str) -> None:
+        done: set[str] = set()
+
+        def resolve(type_: str, name: str, info=None) -> None:
             try:
-                info = zc.get_service_info(type_, name, 3000)
+                info = info or zc.get_service_info(type_, name, 3000)
             except Exception:
                 return
             if not info or not info.addresses:
@@ -2686,6 +2720,9 @@ class MainFrame(wx.Frame):
                 "model": props.get("md") or "Chromecast",
             })
             with lock:
+                if name in done:
+                    return
+                done.add(name)
                 # Two Cast devices sharing a friendly name collapse into one.
                 # Disambiguate by appending the IP so both appear in the list.
                 key = fn
@@ -2707,6 +2744,12 @@ class MainFrame(wx.Frame):
             def remove_service(self, zc_, type_, name):
                 pass
 
+        def ask_avahi() -> None:
+            kind = "_googlecast._tcp.local."
+            for info in caster_linux.avahi_services(kind, DISCOVER_SECONDS):
+                resolve(kind, info.name, info)
+
+        pool.submit(ask_avahi)
         browser = None
         try:
             browser = zeroconf.ServiceBrowser(
@@ -2724,24 +2767,34 @@ class MainFrame(wx.Frame):
             pool.shutdown(wait=True)
         return found
 
-    def _scan_airplay(self) -> dict:
+    def _scan_airplay(self, zc=None) -> dict:
         found: dict[str, Device] = {}
+        # pyatv has devices answer to a port of its own, where a Linux
+        # firewall drops the replies. So find the addresses first, then ask
+        # each device directly.
+        hosts = None
+        if caster_linux.IS_LINUX and zc is not None:
+            hosts = airplay_hosts(zc)
+            if not hosts:
+                return found
         futs = asyncio.run_coroutine_threadsafe(
             pyatv.scan(self.loop_thread.loop, timeout=DISCOVER_SECONDS,
-                       protocol={Protocol.RAOP, Protocol.AirPlay}),
+                       protocol={Protocol.RAOP, Protocol.AirPlay}, hosts=hosts),
             self.loop_thread.loop,
         )
         for cfg in futs.result(DISCOVER_SECONDS + 15):
             if not cfg.name:
                 continue
-            # This app sends audio through RAOP and has no pairing flow.  An
-            # AirPlay-only advertisement, or a RAOP service requiring pairing,
-            # cannot receive anything Caster can send.  Showing it anyway
-            # produces an inevitable, unexplained connection failure.
+            # This app sends audio through RAOP. An AirPlay-only
+            # advertisement, or one that only takes its owner's own Apple
+            # devices, cannot receive anything Caster can send. Showing it
+            # anyway produces an inevitable, unexplained connection failure.
+            # One that wants a code first is paired on its first cast.
             raop = next((service for service in cfg.services
                          if service.protocol == Protocol.RAOP), None)
             if (raop is None
-                    or raop.pairing != PairingRequirement.NotNeeded):
+                    or raop.pairing not in (PairingRequirement.NotNeeded,
+                                            PairingRequirement.Mandatory)):
                 continue
             # Sonos advertises AirPlay 2, and streaming to it that way
             # fails: it demands MFi hardware authentication no Python
@@ -2983,7 +3036,7 @@ class MainFrame(wx.Frame):
 
         scans = [
             ("chromecast", lambda: self._scan_chromecast(zc)),
-            ("airplay", self._scan_airplay),
+            ("airplay", lambda: self._scan_airplay(zc)),
             ("upnp", self._scan_upnp),
             ("sonos", self._scan_sonos),
             ("roku", self._scan_roku),
@@ -3055,6 +3108,8 @@ class MainFrame(wx.Frame):
         self.device_list.Clear()
         for label in sorted(self.devices):
             self.device_list.Append(label)
+        if self._cast_dialog:
+            self._cast_dialog.fill()
         self.set_status(f"{len(self.devices)} device(s).")
         if self.settings["reselect_last_device"]:
             self._reselect_last_device()
@@ -3804,6 +3859,50 @@ class MainFrame(wx.Frame):
 
     # ---- AirPlay ----
 
+    async def _airplay_storage(self, dev: Device):
+        """pyatv's settings for this device, paired with it if it asks for that.
+
+        The ports are ones a Linux firewall can allow, because receivers send
+        their timing requests to them. Elsewhere they are 0, any free port.
+        """
+        loop = asyncio.get_running_loop()
+        storage = FileStorage(os.path.join(
+            os.path.dirname(self.settings.path), "airplay.json"), loop)
+        await storage.load()
+        raop = (await storage.get_settings(dev.key)).protocols.raop
+        service = dev.key.get_service(Protocol.RAOP)
+        if (service.pairing == PairingRequirement.Mandatory
+                and not raop.credentials):
+            pairing = await pyatv.pair(dev.key, Protocol.RAOP, loop,
+                                       storage=storage)
+            try:
+                await pairing.begin()
+                answer = loop.create_future()
+                self._ui(self._ask_airplay_code, dev.name, loop, answer)
+                code = await answer
+                if not code:
+                    raise RuntimeError("pairing was cancelled")
+                pairing.pin(code)
+                await pairing.finish()
+                if not pairing.has_paired:
+                    raise RuntimeError("the code was not accepted")
+                await storage.save()
+            finally:
+                await pairing.close()
+        raop.control_port = caster_linux.airplay_port()
+        raop.timing_port = caster_linux.airplay_port()
+        return storage
+
+    def _ask_airplay_code(self, name: str, loop, answer) -> None:
+        dialog = wx.TextEntryDialog(
+            self if self.IsShown() else None,
+            f"{name} shows a 4-digit code. Type it here:", "Pair with AirPlay")
+        wx.CallLater(200, caster_linux.focus_own_window, "Pair with AirPlay")
+        code = dialog.GetValue() if dialog.ShowModal() == wx.ID_OK else ""
+        dialog.Destroy()
+        loop.call_soon_threadsafe(
+            lambda: answer.done() or answer.set_result(code.strip()))
+
     def _play_airplay(self, dev: Device, url: str, source=None,
                       is_live: Optional[bool] = None) -> None:
         """Stream `url` to an AirPlay receiver over RAOP.
@@ -3850,8 +3949,10 @@ class MainFrame(wx.Frame):
                             None, probe_media, url)
 
                 self._ui(self.set_status, f"Connecting to {dev.name}...")
+                storage = await self._airplay_storage(dev)
                 atv = await pyatv.connect(dev.key, self.loop_thread.loop,
-                                          protocol=Protocol.RAOP)
+                                          protocol=Protocol.RAOP,
+                                          storage=storage)
                 self.atv = atv
                 self._atvs[dev.label] = atv
                 if shutdown.is_set():
@@ -4147,13 +4248,59 @@ class MainFrame(wx.Frame):
     # ---- screen / app-window / system-audio casting ----
 
     def _capture_supported(self) -> bool:
-        """Screen, window and PC-sound capture use gdigrab/ddagrab, dshow and
-        WASAPI loopback, which exist only on Windows. Every entry point (menu,
-        tray, global hotkey) checks here, so macOS/Linux say so instead."""
-        if sys.platform == "win32":
+        """Screen, window and PC-sound capture exist for Windows and Linux.
+        Every entry point (menu, tray, global hotkey) checks here, so macOS
+        says so instead."""
+        if CAN_CAPTURE:
             return True
-        self.set_status(CAPTURE_WINDOWS_ONLY)
+        self.set_status(CAPTURE_UNSUPPORTED)
         return False
+
+    def choose_and_cast(self, request: str) -> None:
+        """Do what `caster --cast-screen` or `--cast-window` asked for.
+
+        The request is "screen", "window" and the id of the window that was
+        active, or "show" from a second start without either.
+        """
+        action, _, current = request.partition(" ")
+        if self._cast_dialog:
+            self._cast_dialog.Raise()
+            caster_linux.focus_own_window(self._cast_dialog.GetTitle())
+            return
+        if action not in ("screen", "window"):
+            self.Show()
+            self.Restore()
+            self.Raise()
+            caster_linux.focus_own_window(self.GetTitle())
+            return
+        if not self._capture_supported():
+            return
+        windows = list_windows() if action == "window" else None
+        if windows == []:
+            self.set_status("No windows found.")
+            answer = wx.ID_CANCEL
+        else:
+            if not self.devices:
+                self.discover()
+            dialog = self._cast_dialog = CastDialog(
+                self, windows, int(current or 0))
+            answer = dialog.ShowModal()
+            self._cast_dialog = None
+            devices = dialog.devices()
+            label, hwnd = "Screen", 0
+            if windows:
+                hwnd, label = dialog.window()
+            dialog.Destroy()
+        if answer == wx.ID_OK and devices:
+            self._ensure_tray()
+            self._cast_capture(label, hwnd=hwnd, devices=devices,
+                               capture_pid=window_pid(hwnd))
+            return
+        if answer == wx.ID_STOP:
+            self.stop()
+        # Opened only for this, and nothing is left to do.
+        if not self.IsShown() and (self._stop_flag or not self._targets):
+            self.Close(True)
 
     def cast_screen(self) -> None:
         """Cast the whole desktop plus system audio to the selected device."""
@@ -4194,8 +4341,8 @@ class MainFrame(wx.Frame):
         dlg.Destroy()
         self._cast_capture(title, hwnd=hwnd, capture_pid=window_pid(hwnd))
 
-    def _offer_audio_fallback(self, label: str, hwnd: int,
-                              reason: str) -> None:
+    def _offer_audio_fallback(self, label: str, hwnd: int, reason: str,
+                              devices: Optional[list] = None) -> None:
         """Ask whether to cast the whole PC's sound after per-app capture fails.
 
         Runs on the UI thread. Some apps render their audio through a process
@@ -4212,7 +4359,7 @@ class MainFrame(wx.Frame):
             return
         # Same window (its picture, if the receiver takes video), but the
         # whole output for sound.
-        self._cast_capture(label, hwnd=hwnd, capture_pid=0)
+        self._cast_capture(label, hwnd=hwnd, capture_pid=0, devices=devices)
 
     def _install_grabber_cache(self) -> None:
         """Let the screen-grabber probe remember its answer between launches.
@@ -4276,8 +4423,10 @@ class MainFrame(wx.Frame):
             capture_pid=capture_pid)
 
     def _cast_capture(self, label: str, hwnd: int = 0,
-                      audio_only: bool = False, capture_pid: int = 0) -> None:
-        """Start a live capture and hand it to every selected device.
+                      audio_only: bool = False, capture_pid: int = 0,
+                      devices: Optional[list] = None) -> None:
+        """Start a live capture and hand it to `devices`, or else to every
+        selected device.
 
         With ``capture_pid`` the audio is only that process tree's, not the
         whole PC's output; a failure to open it is offered as a fallback to
@@ -4295,7 +4444,7 @@ class MainFrame(wx.Frame):
         seconds, so this runs off the UI thread and its failures are
         reported rather than leaving a device that quietly plays nothing.
         """
-        devices = self.selected_devices()
+        devices = devices or self.selected_devices()
         if not devices:
             self.set_status("Pick a device first.")
             return
@@ -4354,7 +4503,8 @@ class MainFrame(wx.Frame):
                     # choose to widen it.
                     for done in started:
                         done.stop()
-                    self._ui(self._offer_audio_fallback, label, hwnd, str(exc))
+                    self._ui(self._offer_audio_fallback, label, hwnd, str(exc),
+                             devices)
                     return
                 except Exception as exc:
                     for done in started:
@@ -5259,9 +5409,23 @@ async def _set_atv_volume(atv, level: float) -> None:
 
 
 def main() -> None:
+    request = {"--cast-screen": "screen", "--cast-window": "window"}.get(
+        (sys.argv[1:] or [""])[0], "show")
+    server = None
+    if caster_linux.IS_LINUX:
+        if request == "window":     # the one to offer, before ours opens
+            request += f" {caster_linux.active_window()}"
+        if caster_linux.hand_over(request):
+            return
+        server = caster_linux.claim_instance()
     app = wx.App(False)
-    frame = MainFrame()
-    if not frame.settings["discover_on_launch"]:
+    frame = MainFrame(show=request == "show")
+    if server:
+        caster_linux.serve_requests(
+            server, lambda text: wx.CallAfter(frame.choose_and_cast, text))
+    if request != "show":
+        wx.CallAfter(frame.choose_and_cast, request)
+    elif not frame.settings["discover_on_launch"]:
         frame.set_status("Ready. Ctrl+D to scan.")
     app.MainLoop()
 

@@ -16,6 +16,7 @@ import sys
 import wx
 import wx.adv
 
+import caster_linux
 from caster_config import QUALITY_PRESETS
 
 
@@ -70,6 +71,8 @@ class NvdaSpeaker:
             return False
 
     def speak(self, text: str, interrupt: bool = False) -> None:
+        if text and caster_linux.IS_LINUX:
+            caster_linux.speak(text)
         if not text or self._dll is None:
             return
         try:
@@ -339,6 +342,88 @@ class TrayIcon(wx.adv.TaskBarIcon):
         self.frame.Show()
         self.frame.Restore()
         self.frame.Raise()
+
+
+# ---------------------------------------------------------------------------
+# Cast dialog
+# ---------------------------------------------------------------------------
+
+class CastDialog(wx.Dialog):
+    """Where to cast the computer or one window to: what the keyboard
+    shortcuts open. It fills in while the search for devices runs."""
+
+    def __init__(self, frame, windows: list | None, current: int) -> None:
+        # A hidden parent would keep the dialog out of the window list.
+        super().__init__(frame if frame.IsShown() else None,
+                         title="Cast a window" if windows else "Cast this computer",
+                         style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+        self.frame, self.windows = frame, windows or []
+        self.labels: list = []
+        box = wx.BoxSizer(wx.VERTICAL)
+        self.window_list = None
+        if windows:
+            self.window_list = labelled(
+                self, box, "&Window:",
+                lambda p: wx.ListBox(p, choices=[title for _, title in windows]),
+                proportion=1)
+            ids = [xid for xid, _ in windows]
+            self.window_list.SetSelection(ids.index(current) if current in ids else 0)
+        self.device_list = labelled(
+            self, box, "Cast &to:",
+            lambda p: wx.CheckListBox(p, choices=[]), proportion=1)
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        self.cast = wx.Button(self, wx.ID_OK, "&Cast")
+        self.cast.SetDefault()
+        again = wx.Button(self, label="&Search again")
+        stop = wx.Button(self, wx.ID_STOP, "S&top casting")
+        stop.Enable(bool(frame._targets) and not frame._stop_flag)
+        for button in (self.cast, again, stop, wx.Button(self, wx.ID_CANCEL, "Cancel")):
+            row.Add(button, 0, wx.RIGHT, 8)
+        box.Add(row, 0, wx.ALL, 8)
+        self.SetSizerAndFit(box)
+        self.SetSize(wx.Size(520, 460))
+        again.Bind(wx.EVT_BUTTON, lambda e: frame.discover())
+        stop.Bind(wx.EVT_BUTTON, lambda e: self.EndModal(wx.ID_STOP))
+        self.Bind(wx.EVT_CHAR_HOOK, self._on_key)
+        self.fill()
+        (self.window_list or self.device_list).SetFocus()
+        if caster_linux.IS_LINUX:
+            wx.CallLater(200, caster_linux.focus_own_window, self.GetTitle())
+
+    def _on_key(self, event) -> None:
+        # GTK lists keep Enter for themselves.
+        if (event.GetKeyCode() in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER)
+                and isinstance(self.FindFocus(), wx.ListBox)):
+            self.EndModal(wx.ID_OK)
+        else:
+            event.Skip()
+
+    def fill(self) -> None:
+        """Show the devices found so far, keeping what was chosen."""
+        checked = {self.labels[i] for i in self.device_list.GetCheckedItems()}
+        index = self.device_list.GetSelection()
+        chosen = self.labels[index] if index != wx.NOT_FOUND else ""
+        self.labels = sorted(self.frame.devices)
+        self.device_list.Set([
+            label if self.frame.devices[label].supports_video
+            else label + ", sound only" for label in self.labels])
+        for position, label in enumerate(self.labels):
+            self.device_list.Check(position, label in checked)
+        for label in (chosen, *self.frame.settings["last_devices"], *self.labels[:1]):
+            if label in self.labels:
+                self.device_list.SetSelection(self.labels.index(label))
+                break
+        self.cast.Enable(bool(self.labels))
+
+    def devices(self) -> list:
+        """The ticked devices, or the highlighted one when none is ticked."""
+        picked = list(self.device_list.GetCheckedItems()) or [
+            i for i in [self.device_list.GetSelection()] if i != wx.NOT_FOUND]
+        return [self.frame.devices[self.labels[i]] for i in picked
+                if self.labels[i] in self.frame.devices]
+
+    def window(self) -> tuple:
+        return self.windows[self.window_list.GetSelection()]
 
 
 # ---------------------------------------------------------------------------

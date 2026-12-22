@@ -1,6 +1,6 @@
 # Caster
 
-A vibe-coded, screen-reader-friendly desktop caster for Windows. Send a file, a URL, your screen, one app window, or just this PC's sound to whatever is on your network — Chromecast, AirPlay, UPnP/DLNA, Sonos, Roku, or Kodi.
+A vibe-coded, screen-reader-friendly desktop caster for Windows and Linux. Send a file, a URL, your screen, one app window, or just this PC's sound to whatever is on your network — Chromecast, AirPlay, UPnP/DLNA, Sonos, Roku, or Kodi.
 
 [![Join SerrebiProjects on Telegram](https://img.shields.io/badge/Telegram-SerrebiProjects-2CA5E0?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/SerrebiProjects)
 
@@ -10,7 +10,7 @@ A vibe-coded, screen-reader-friendly desktop caster for Windows. Send a file, a 
 
 - Casts local media files, http(s) URLs, live IPTV channels, and YouTube links.
 - Casts your whole screen, a single app window, or this PC's sound on its own.
-- Speaks six protocols: Chromecast, AirPlay (RAOP), UPnP/DLNA, Sonos, Roku, and Kodi.
+- Speaks six protocols: Chromecast, AirPlay (RAOP), UPnP/DLNA, Sonos, Roku, and Kodi. AirPlay carries sound only, on AirPlay 2 receivers too. A receiver that asks for a code, such as an Apple TV, shows it on the first cast and is remembered.
 - Multi-room: tick several devices and they all play at once.
 - Groups Sonos speakers and MusicCast zones so the receiver keeps them in step, rather than sending each its own copy and letting them drift.
 - Finds devices on all six protocols at once — a full scan takes about five seconds, not half a minute.
@@ -75,6 +75,19 @@ keeps its downloaded archive. Details are saved in
 | Ctrl+Alt+Up / Down | Volume up or down |
 
 These are system-wide. If another program already owns one, Caster says so in the status line rather than losing it silently.
+
+On Linux, give these two commands to keyboard shortcuts of your desktop:
+
+- `Caster --cast-screen` lists every device it finds and casts the whole computer to the ones you choose.
+- `Caster --cast-window` does the same for one window and its own sound. The window you were in is already selected.
+
+## Casting the screen on Linux
+
+This needs an X11 session, PipeWire, `ffmpeg`, `pactl`, `parec`, `pw-record` and `spd-say`. `avahi-browse` makes finding devices more reliable.
+
+Receivers fetch the picture and sound from your computer, so a firewall has to let them in: open ports 45100 to 45131, both TCP and UDP. Without that, a cast starts and nothing plays.
+
+A minimized window is opened first, because a hidden one has no picture to cast.
 
 ## Diagnostic trace
 

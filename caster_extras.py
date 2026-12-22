@@ -18,16 +18,19 @@ import ctypes
 import os
 import queue
 import re
+import secrets
 import select
 import shutil
 import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
 import urllib.request as _urlreq
 
+import caster_linux as cl
 from caster_metadata import didl_metadata_fields, xml_text
 
 
@@ -137,7 +140,17 @@ def _no_window_kwargs() -> dict:
         si.wShowWindow = 0
         return {"startupinfo": si,
                 "creationflags": _no_window_creationflags()}
-    return {}
+    return {"env": cl.child_env()} if cl.IS_LINUX else {}
+
+
+def http_server(handler) -> http.server.ThreadingHTTPServer:
+    """A server for receivers to fetch from, on a port a firewall can allow."""
+    for port in (*cl.PORTS, 0):
+        try:
+            return http.server.ThreadingHTTPServer(("0.0.0.0", port), handler)
+        except OSError:
+            if not port:
+                raise
 
 
 # ---------------------------------------------------------------------------
@@ -194,9 +207,11 @@ def ssdp_sockets() -> list[socket.socket]:
                 # Binding the source receives its unicast replies; setting
                 # the multicast interface also makes the intended outbound
                 # route explicit instead of trusting Windows' route metric.
-                sock.bind((source, 0))
+                cl.bind_udp(sock, source)
                 sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF,
                                 socket.inet_aton(source))
+            elif cl.IS_LINUX:
+                cl.bind_udp(sock, "")
         except OSError:
             sock.close()
             continue
@@ -624,7 +639,7 @@ class FileServer:
             def log_message(self, *a):
                 pass
 
-        self.httpd = http.server.ThreadingHTTPServer(("0.0.0.0", 0), Handler)
+        self.httpd = http_server(Handler)
         self.port = self.httpd.server_address[1]
         threading.Thread(target=self.httpd.serve_forever, daemon=True,
                          name="caster-file").start()
@@ -678,6 +693,7 @@ class AudioTap:
         self._thread = None
         self._ready = threading.Event()
         self._error = None
+        self.proc = None        # Linux: the program that records
 
     def start(self) -> None:
         if self._thread:
@@ -744,6 +760,8 @@ class AudioTap:
     def _run(self) -> None:
         pa = stream = None
         try:
+            if cl.IS_LINUX:
+                return cl.record_output(self)
             import pyaudiowpatch as pw
             pa = pw.PyAudio()
             dev = _pick_loopback_device(pa, pw, self.device_name)
@@ -774,6 +792,8 @@ class AudioTap:
 
     def stop(self) -> None:
         self._stop.set()
+        if self.proc:
+            _terminate(self.proc)       # wakes the thread that reads from it
         thread, self._thread = self._thread, None
         if thread:
             thread.join(timeout=2)
@@ -960,6 +980,8 @@ def window_pid(hwnd: int) -> int:
     """The process id that owns a top-level window, or 0."""
     if not hwnd:
         return 0
+    if cl.IS_LINUX:
+        return cl.window_pid(hwnd)
     pid = ctypes.c_uint32()
     ctypes.windll.user32.GetWindowThreadProcessId(
         ctypes.c_void_p(int(hwnd)), ctypes.byref(pid))
@@ -991,6 +1013,13 @@ class ProcessLoopbackTap(AudioTap):
         self.channels = 2
 
     def _run(self) -> None:
+        if cl.IS_LINUX:
+            try:
+                cl.record_window(self)
+            except Exception as exc:    # surfaced by start()
+                self._error = ProcessAudioError(str(exc))
+                self._ready.set()
+            return
         c_void_p = ctypes.c_void_p
         c_long = ctypes.c_long
         c_ulong = ctypes.c_ulong
@@ -1216,6 +1245,8 @@ def _pick_loopback_device(pa, pw, wanted: str = ""):
 
 def list_output_devices() -> list:
     """Capturable outputs as [(label, name), ...], default first."""
+    if cl.IS_LINUX:
+        return cl.output_devices()
     try:
         import pyaudiowpatch as pw
     except ImportError:
@@ -1254,6 +1285,8 @@ def list_input_devices() -> list:
     by ffmpeg's own DirectShow input, and only the name DirectShow uses
     will actually open there.
     """
+    if cl.IS_LINUX:
+        return cl.input_devices()
     devices = [("No microphone", "")]
     try:
         proc = subprocess.run(
@@ -1432,6 +1465,8 @@ def pick_screen_grabber(timeout: float = 2.5) -> str:
 
 def _probe_screen_grabber(timeout: float) -> str:
     """Run the ddagrab probe once. Always answers; never raises."""
+    if sys.platform != "win32":
+        return "gdigrab"                # neither exists; see _video_input
     try:
         ff = _find_ffmpeg()
     except Exception:
@@ -1546,6 +1581,7 @@ class ScreenSource:
         self.tap = (ProcessLoopbackTap(capture_pid) if capture_pid
                     else AudioTap(audio_device))
         self.url = ""
+        self.token = ""
         self.httpd = None
         self._procs: set = set()
         self._procs_lock = threading.Lock()
@@ -1614,6 +1650,12 @@ class ScreenSource:
         grabber for a single frame answers that, and costs a fraction of
         running the whole capture-encode-serve chain to look at its output.
         """
+        if cl.IS_LINUX:
+            try:
+                cl.show_window(self.hwnd)
+            except Exception as exc:
+                raise RuntimeError(f"cannot capture that window: {exc}") from exc
+            return
         specs = self._window_specs()
         for index, spec in enumerate(specs):
             cmd = [_find_ffmpeg(), "-hide_banner", "-loglevel", "error",
@@ -1641,12 +1683,14 @@ class ScreenSource:
         self._stopped = False
         self.tap.start()
         handler = functools.partial(_LiveStreamHandler, self)
-        self.httpd = http.server.ThreadingHTTPServer(("0.0.0.0", 0), handler)
+        self.httpd = http_server(handler)
         self.httpd.daemon_threads = True
         threading.Thread(target=self.httpd.serve_forever, daemon=True,
                          name="caster-live-http").start()
+        # The secret part keeps others on the network from watching along.
+        self.token = secrets.token_urlsafe(9)
         self.url = (f"http://{_lan_ip()}:{self.httpd.server_address[1]}"
-                    f"/{self.path}")
+                    f"/{self.token}/{self.path}")
 
     #: Enough bytes to prove real media is moving, not just a container
     #: header the encoder wrote before dying.
@@ -1831,8 +1875,9 @@ class ScreenSource:
         system_audio = "0:a" if self.audio_only else "1:a"
         mic_input = ("1" if self.audio_only else "2") if self.mic_device else ""
         if self.mic_device:
-            cmd += ["-thread_queue_size", "1024", "-f", "dshow",
-                    "-i", f"audio={self.mic_device}"]
+            cmd += ["-thread_queue_size", "1024",
+                    *(["-f", "pulse", "-i", self.mic_device] if cl.IS_LINUX
+                      else ["-f", "dshow", "-i", f"audio={self.mic_device}"])]
         if not self.audio_only:
             cmd += ["-map", "0:v"]
         if self.mic_device:
@@ -1889,6 +1934,11 @@ class ScreenSource:
         return specs
 
     def _video_input(self) -> list:
+        if cl.IS_LINUX:
+            return ["-thread_queue_size", "1024", "-f", "x11grab",
+                    "-framerate", str(self.fps), "-draw_mouse", "1",
+                    *(["-window_id", str(self.hwnd)] if self.hwnd else []),
+                    "-i", os.environ.get("DISPLAY", ":0")]
         if self.hwnd:
             # ddagrab can only take a whole output, so a single window is
             # always the GDI path.
@@ -1979,7 +2029,7 @@ class _LiveStreamHandler(http.server.BaseHTTPRequestHandler):
 
     def _serve(self, body: bool) -> None:
         src = self.source
-        if self.path.lstrip("/") not in (src.path, ""):
+        if self.path != f"/{src.token}/{src.path}":
             self.send_error(404)
             return
         endless_wav = src.container == "wav"
@@ -2036,6 +2086,8 @@ def _window_title(hwnd: int) -> str:
 
 def list_windows() -> list:
     """Visible top-level windows with titles: [(hwnd, title), ...]."""
+    if cl.IS_LINUX:
+        return cl.list_windows()
     import ctypes
     from ctypes import wintypes
     result = []

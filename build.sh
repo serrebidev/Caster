@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# macOS/Linux build. Windows uses release.py. Screen, window and system-audio
-# capture are Windows-only; ffmpeg must be installed on the system.
+# macOS/Linux build. Windows uses release.py. macOS cannot capture the screen
+# or sound; ffmpeg must be installed on the system.
 #   macOS: dist/Caster-macos.zip (Caster.app)
 #   Linux: dist/Caster-linux-x86_64.tar.gz (Caster/ folder)
 set -euo pipefail

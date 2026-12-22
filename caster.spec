@@ -25,6 +25,7 @@ a = Analysis(
         "caster_devices",
         "caster_ui",
         "sni_tray",
+        "Xlib.ext.res",
         # The Linux tray imports dbus_next inside its worker thread.
         "dbus_next",
         "dbus_next.aio",

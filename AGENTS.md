@@ -1,6 +1,6 @@
 # Caster — agent notes
 
-Repo dir YamahaAmp. App name Caster. Windows only. Python 3.14.7. wxPython GUI.
+Repo dir YamahaAmp. App name Caster. Windows, Linux, macOS. Python 3.14.7. wxPython GUI.
 
 ## What app do
 
@@ -43,8 +43,12 @@ pinned BtbN GPL static ffmpeg.exe, sha256-checked, put first on PATH; choco/gyan
 `build.sh` and attach. `gh workflow run cloud-release.yml -f dry_run=true` builds all
 three as artifacts, publishes nothing; `-f dry_run=false -f bump=patch` is real.
 Watch: `gh run watch <id> --exit-status`. Never run it while a local release runs.
-macOS/Linux: URL, file and device casting work; screen, window and system-audio
-capture are Windows-only (`_capture_supported` guards menu, tray and hotkeys);
+Linux captures too (`caster_linux.py`: x11grab, parec, pw-record + pw-link, X11
+only); macOS has no capture (`_capture_supported` guards menu, tray and hotkeys).
+Linux servers and searches use ports 45100-45131 so one firewall rule covers
+them; SerrebiOS opens exactly those. Its devices also come from `avahi-browse`,
+because Wi-Fi loses the single mDNS answer a fresh search gets. System programs
+must start with `child_env()`, or they load PyInstaller's libraries. macOS/Linux:
 updater opens the release page; ffmpeg comes from the system. wx.Accessible is
 MSAA/Windows-only: `labelled()` attaches it only on `__WXMSW__` (GTK raised
 NotImplementedError at startup). Test Linux over `ssh wsl-build`

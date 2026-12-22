@@ -2,6 +2,8 @@
 wxPython>=4.3.1
 # Linux tray icon = StatusNotifierItem over D-Bus (sni_tray.py).
 dbus-next>=0.2.3; platform_system == "Linux"
+# Linux window capture (caster_linux.py).
+python-xlib>=0.33; platform_system == "Linux"
 pychromecast>=14.0.10
 pyatv>=0.18.0
 miniaudio>=1.71

@@ -330,8 +330,9 @@ def test_cast_file_explains_that_a_musiccast_zone_is_not_a_transport(
     assert messages[-1] == "Select a playback device; a MusicCast zone follows it."
 
 
-def test_airplay_discovery_only_lists_unpaired_raop_receivers(frame, monkeypatch):
-    """An AirPlay-only or pairing-required device cannot play RAOP audio."""
+def test_airplay_discovery_only_lists_receivers_raop_can_reach(frame, monkeypatch):
+    """An AirPlay-only device, or one for its owner's own Apple devices, cannot
+    play RAOP audio. One that wants a code can: it is paired when first used."""
     def service(protocol, pairing):
         return types.SimpleNamespace(protocol=protocol, pairing=pairing)
     usable = types.SimpleNamespace(
@@ -349,15 +350,67 @@ def test_airplay_discovery_only_lists_unpaired_raop_receivers(frame, monkeypatch
         services=[service(caster.Protocol.AirPlay,
                           caster.PairingRequirement.Mandatory)],
         device_info="")
+    owner_only = types.SimpleNamespace(
+        name="MacBook",
+        services=[service(caster.Protocol.RAOP,
+                          caster.PairingRequirement.Unsupported)],
+        device_info="")
     result = types.SimpleNamespace(
-        result=lambda timeout: [usable, pairing_required, airplay_only])
+        result=lambda timeout: [usable, pairing_required, airplay_only,
+                                owner_only])
     monkeypatch.setattr(caster.pyatv, "scan", lambda *args, **kwargs: object())
     monkeypatch.setattr(caster.asyncio, "run_coroutine_threadsafe",
                         lambda *args, **kwargs: result)
     frame.loop_thread = types.SimpleNamespace(loop=object())
     found = frame._scan_airplay()
-    assert list(found) == ["R&B Room"]
+    assert list(found) == ["R&B Room", "Living Room"]
     assert found["R&B Room"].key is usable
+
+
+@pytest.mark.parametrize("code,paired", [("1234", True), ("", False)])
+def test_airplay_pairs_once_and_remembers_it(frame, monkeypatch, tmp_path,
+                                            code, paired):
+    """The code is asked for on the first cast only, and cancelling says so."""
+    import asyncio
+    from pyatv.conf import AppleTV, ManualService
+    service = ManualService("id", caster.Protocol.RAOP, 7000, {},
+                            pairing_requirement=caster.PairingRequirement.Mandatory)
+    config = AppleTV("192.0.2.70", "Living Room")
+    config.add_service(service)
+    asked, closed = [], []
+
+    async def pair(conf, protocol, loop, storage):
+        settings = await storage.get_settings(conf)
+
+        async def nothing():
+            pass
+
+        async def finish():
+            settings.protocols.raop.credentials = "secret"
+
+        async def close():
+            closed.append(True)
+        return types.SimpleNamespace(begin=nothing, pin=asked.append,
+                                     finish=finish, has_paired=True, close=close)
+
+    monkeypatch.setattr(caster.pyatv, "pair", pair)
+    frame.settings = types.SimpleNamespace(path=str(tmp_path / "settings.json"))
+    frame._ui = lambda call, *args: call(*args)
+    frame._ask_airplay_code = lambda name, loop, answer: answer.set_result(code)
+    dev = Device("airplay", "Living Room", config)
+
+    async def settings():
+        storage = await frame._airplay_storage(dev)
+        return (await storage.get_settings(config)).protocols.raop
+
+    if not paired:
+        with pytest.raises(RuntimeError, match="cancelled"):
+            asyncio.run(settings())
+    else:
+        assert asyncio.run(settings()).credentials == "secret"
+        assert asyncio.run(settings()).credentials == "secret"
+        assert asked == [code]
+    assert closed == [True]
 
 
 def test_airplay_runner_only_kills_its_own_ffmpeg_process(frame):
