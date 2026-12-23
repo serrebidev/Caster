@@ -1546,7 +1546,9 @@ class Mp4Padder:
 
     def __init__(self, bytes_per_second: float) -> None:
         self._rate = bytes_per_second
-        self._start = time.monotonic()
+        #: Seconds spent waiting for the encoder. Time a slow network held a
+        #: write back is left out: filler for it would only add to the delay.
+        self.waited = 0.0
         self._sent = 0
         self._head = b""        # the part of a box header read so far
         self._left = 0          # bytes of the current box still to come
@@ -1571,11 +1573,8 @@ class Mp4Padder:
             out += part
             if self._media and not self._left:
                 self._media = False
-                due = (time.monotonic() - self._start) * self._rate
-                missing = int(due) - self._sent - len(out)
+                missing = int(self.waited * self._rate) - self._sent - len(out)
                 if missing >= 8:
-                    # Never more than a second at once after a stall.
-                    missing = min(missing, int(self._rate))
                     out += struct.pack(">I4s", missing, b"free")
                     out += bytes(missing - 8)
         self._sent += len(out)
@@ -1855,10 +1854,14 @@ class ScreenSource:
                 # read1, not read: read() would sit on the encoder's output
                 # until a full buffer had accumulated, which on a mostly still
                 # screen is a fraction of a second of pure added delay.
+                asked = time.monotonic()
                 chunk = proc.stdout.read1(65536)
                 if not chunk:
                     break
-                write(padder.feed(chunk) if padder else chunk)
+                if padder:
+                    padder.waited += time.monotonic() - asked
+                    chunk = padder.feed(chunk)
+                write(chunk)
         finally:
             self.tap.unsubscribe(q)
             with self._procs_lock:

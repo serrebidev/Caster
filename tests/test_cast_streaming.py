@@ -377,10 +377,13 @@ class FakeReceiver:
         self.rate, self.rates, self.dried = 1.0, [], 0
         self.status = types.SimpleNamespace(
             player_state="PLAYING", supported_media_commands=commands,
-            adjusted_current_time=0.0)
+            adjusted_current_time=0.0, content_id="http://pc/live.mp4")
+        self.app_id = caster.MainFrame.CAST_APP_ID
+        self.asked = 0
         self.seen = clock[0]
 
     def update_status(self):
+        self.asked += 1
         self.lag -= (self.clock[0] - self.seen) * (self.rate - 1.0)
         self.seen = self.clock[0]
         self.status.player_state = "PLAYING"
@@ -396,16 +399,32 @@ class FakeReceiver:
 
 
 def keep_close(monkeypatch, receiver, clock, seconds=120):
-    src = types.SimpleNamespace(joined={"tv": 0.0})
+    src = types.SimpleNamespace(joined={"tv": 0.0}, url="http://pc/live.mp4")
     frame = types.SimpleNamespace(
         _sources=[src], _is_current=lambda session: clock[0] < seconds,
         **{name: getattr(caster.MainFrame, name) for name in (
             "CAPTURE_LAG", "CAPTURE_LAG_DRIFT", "CATCH_UP_RATE",
-            "CATCH_UP_LIMIT")})
+            "CATCH_UP_LIMIT", "CAST_APP_ID")})
     monkeypatch.setattr(caster.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(caster.time, "sleep",
                         lambda s: clock.__setitem__(0, clock[0] + s))
-    caster.MainFrame._keep_close(frame, receiver, src, "tv", [])
+    caster.MainFrame._keep_close(frame, receiver, receiver, src, "tv", [])
+
+
+def test_a_chromecast_left_for_another_app_is_not_taken_back(monkeypatch):
+    clock = [0.0]
+    tv = FakeReceiver(clock, 4.3)
+    tv.app_id = "SomethingElse"
+    keep_close(monkeypatch, tv, clock)
+    assert tv.asked == 0 and tv.rates == []
+
+
+def test_someone_elses_video_is_not_sped_up(monkeypatch):
+    clock = [0.0]
+    tv = FakeReceiver(clock, 4.3)
+    tv.status.content_id = "http://phone/film.mp4"
+    keep_close(monkeypatch, tv, clock)
+    assert tv.rates == []
 
 
 def test_a_chromecast_catches_up_with_the_screen_once(monkeypatch):
@@ -486,7 +505,7 @@ def test_only_a_live_capture_shortens_the_airplay_hold():
     assert run(0.0) == 22050 + 44100
 
 
-def test_a_still_screen_still_fills_the_receivers_buffer(monkeypatch):
+def test_a_still_screen_still_fills_the_receivers_buffer():
     """Padding keeps the rate up, wherever the encoder's output is split."""
     import struct
     import caster_extras as ce
@@ -498,12 +517,12 @@ def test_a_still_screen_still_fills_the_receivers_buffer(monkeypatch):
     for i in range(10):
         boxes += [box(b"moof", b"m" * 20), box(b"mdat", bytes([i]) * 50)]
     stream = b"".join(boxes)
-    clock = [0.0]
-    monkeypatch.setattr(ce.time, "monotonic", lambda: clock[0])
     padder, out = ce.Mp4Padder(1000), b""
     for i in range(0, len(stream), 7):
-        clock[0] += 0.05
+        padder.waited += 0.05
         out += padder.feed(stream[i:i + 7])
+    # A write the network held up for a minute asks for no filler.
+    assert len(padder.feed(boxes[-1])) <= len(boxes[-1])
     kept, at, filler = [], 0, 0
     while at < len(out):
         size, kind = struct.unpack(">I4s", out[at:at + 8])
@@ -513,4 +532,4 @@ def test_a_still_screen_still_fills_the_receivers_buffer(monkeypatch):
             kept.append(out[at:at + size])
         at += size
     assert kept == boxes            # nothing of the video changed
-    assert filler and 0.9 <= len(out) / (clock[0] * 1000) <= 1.0
+    assert filler and 0.9 <= len(out) / (padder.waited * 1000) <= 1.0

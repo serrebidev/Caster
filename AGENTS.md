@@ -149,6 +149,10 @@ number smaller; the result would be faster but unreliable.
 - Chromecast starts on BYTES held, not seconds. Blank screen = 5 KB/s, so it
   started 20 s late and stayed 20 s behind; a normal desktop 4.3 s. `Mp4Padder`
   adds `free` boxes up to the set bitrate: starts in 2 s, 2.6 to 3.3 s behind.
+  It counts only time waiting for the encoder. Wall-clock time (v0.6.1) also
+  counted blocked writes, so a link slower than the bitrate fell 49 s behind.
+- `update_status()` relaunches the Cast app when it is not on the TV. Check
+  `cast.app_id` first.
 - Encoder filler is no substitute: the MP4 muxer strips what h264_qsv writes
   (MPEG-TS keeps it).
 - `_keep_close` then plays at 1.2x down to `CAPTURE_LAG` (2.0; settles at 1.8).

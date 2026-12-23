@@ -3825,11 +3825,11 @@ class MainFrame(wx.Frame):
     #: 2026-12-22: at 1.8 s it plays without a pause; on the way to 1.5 s it
     #: ran dry twice.
     CAPTURE_LAG = 2.0
-    CAPTURE_LAG_DRIFT = 1.0
+    CAPTURE_LAG_DRIFT = 0.5
     CATCH_UP_RATE = 1.2
     CATCH_UP_LIMIT = 60.0
 
-    def _keep_close(self, mc, src, host: str, session: list) -> None:
+    def _keep_close(self, cast, mc, src, host: str, session: list) -> None:
         """Keep a Chromecast near the live end of a screen capture.
 
         What the receiver gathers before it starts stays between the screen
@@ -3842,8 +3842,15 @@ class MainFrame(wx.Frame):
         while self._is_current(session) and src in self._sources:
             time.sleep(0.5 if fast_since else 2.0)
             try:
+                # Asking for the status starts the Cast app again when someone
+                # left it on the TV. And what plays may be someone else's.
+                if cast.app_id != self.CAST_APP_ID:
+                    continue
                 mc.update_status()
                 status = mc.status
+                if status.content_id != src.url:
+                    fast_since = 0.0
+                    continue
                 position = status.adjusted_current_time
                 joined = src.joined.get(host)
                 if status.player_state == "BUFFERING" and fast_since:
@@ -4099,10 +4106,10 @@ class MainFrame(wx.Frame):
                                 cast, play_url, load_mime, stream_type)
                         capture = next(
                             (s for s in self._sources if s.url == play_url), None)
-                        if capture is not None:
+                        if capture is not None and not capture.audio_only:
                             threading.Thread(
                                 target=self._keep_close,
-                                args=(mc, capture, host, session),
+                                args=(cast, mc, capture, host, session),
                                 daemon=True, name="cast-keep-close").start()
                         kind = "live" if stream_type == "LIVE" else "file"
                         self._ui(self.set_status,
@@ -4760,10 +4767,10 @@ class MainFrame(wx.Frame):
                     continue
                 groups.setdefault(
                     self._capture_container(dev, audio_only), []).append(dev)
-            # AirPlay reads the capture tap directly rather than over HTTP,
-            # so it needs a source to exist but not a stream to be served.
-            if not groups and any(d.kind == "airplay" for d in devices):
-                groups["wav"] = []
+            # AirPlay reads the plain sound: in an MP4 it comes in bursts, too
+            # far apart for the little that LivePcm keeps.
+            if any(d.kind == "airplay" for d in devices):
+                groups.setdefault("wav", [])
             return groups
 
         by_container = by_format(devices)
@@ -4835,7 +4842,8 @@ class MainFrame(wx.Frame):
             for dev in grouped:
                 if dev.kind == "airplay":
                     self._ui(self._if_current, session,
-                             self._play_airplay, dev, "", started[0])
+                             self._play_airplay, dev, "",
+                             next(s for s in started if s.container == "wav"))
             for dev in grouped:
                 self.settings.note_device(dev.label)
             # The receiver's own connection is what proves the chain works.
