@@ -117,3 +117,12 @@ def test_avahi_output_becomes_services():
     assert info.name == "R&B \u2019s." + kind
     assert (ce.mdns_host(info), info.port) == ("192.0.2.7", 8009)
     assert info.properties[b"fn"].decode() == 'Kid\u00e9 "TV"; big'
+
+
+def test_every_control_of_the_cast_dialog_has_its_own_alt_key():
+    """Two controls with one key only take turns getting the focus."""
+    import inspect
+    import re
+    from caster_ui import CastDialog
+    keys = re.findall(r'"[^"&\n]*&(\w)[^"\n]*"', inspect.getsource(CastDialog.__init__))
+    assert len(keys) == 5 and len({key.lower() for key in keys}) == 5

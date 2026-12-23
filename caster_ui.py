@@ -370,7 +370,7 @@ class CastDialog(wx.Dialog):
             ids = [xid for xid, _ in windows]
             self.window_list.SetSelection(ids.index(current) if current in ids else 0)
         self.device_list = labelled(
-            self, box, "Cast &to:",
+            self, box, "Cast to these &devices:",
             lambda p: wx.CheckListBox(p, choices=[]), proportion=1)
         row = wx.BoxSizer(wx.HORIZONTAL)
         self.cast = wx.Button(self, wx.ID_OK, "&Cast")
