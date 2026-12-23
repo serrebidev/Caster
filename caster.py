@@ -2373,9 +2373,33 @@ class Device:
         return f"Device({self.kind}, {self.name!r})"
 
 
+def _format_time(seconds: float) -> str:
+    """Format a playback timestamp as MM:SS or H:MM:SS."""
+    total = max(0, int(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+class _FileDropTarget(wx.FileDropTarget):
+    """Drop a local media file onto the window to cast it immediately."""
+
+    def __init__(self, on_drop) -> None:
+        super().__init__()
+        self._on_drop = on_drop
+
+    def OnDropFiles(self, x: int, y: int, filenames: list[str]) -> bool:
+        if not filenames:
+            return False
+        wx.CallAfter(self._on_drop, filenames[0])
+        return True
+
+
 class MainFrame(wx.Frame):
     def __init__(self, show: bool = True) -> None:
-        super().__init__(None, title=APP_TITLE, size=(560, 480))
+        super().__init__(None, title=APP_TITLE, size=(700, 640))
         self.loop_thread = LoopThread()
         self.loop_thread.start()
         self.loop_thread.ready.wait()
@@ -2421,6 +2445,7 @@ class MainFrame(wx.Frame):
         self._sources: list = []
         self._targets: list = []     # every device currently being cast to
         self._updating_slider = False
+        self._discovering = False
         self._muted = False
         self._pre_mute_volume = 100
         self._cast_started = 0.0
@@ -2460,63 +2485,241 @@ class MainFrame(wx.Frame):
             self._report_lost_hotkeys(self.hotkeys.register_all())
 
         self.vol_slider.SetValue(int(self.settings["volume"]))
+        self._update_volume_label(int(self.settings["volume"]))
+        self._update_selection_summary()
+        self._update_playback_controls()
+        self.Layout()
+        self.Centre()
         if show:
             self.Show()
+            # wxMSW needs an explicit size/layout pass after Show() when a
+            # frame hosts nested panels, otherwise controls stay piled at (0,0)
+            # until the user manually resizes the window.
+            self.SendSizeEvent()
+            wx.CallAfter(self.Layout)
         if show and self.settings["discover_on_launch"]:
             self.discover()
 
     # ---------- UI ----------
 
+    @staticmethod
+    def _ui_palette() -> dict[str, wx.Colour]:
+        """Adaptive light/dark palette built from the OS theme."""
+        try:
+            dark = wx.SystemSettings.GetAppearance().IsDark()
+        except Exception:
+            dark = False
+        if dark:
+            return {
+                "bg": wx.Colour(28, 30, 34),
+                "card": wx.Colour(38, 41, 47),
+                "border": wx.Colour(62, 67, 77),
+                "header": wx.Colour(33, 37, 45),
+                "accent": wx.Colour(96, 165, 250),
+                "muted": wx.Colour(168, 176, 189),
+                "fg": wx.Colour(240, 242, 245),
+                "badge_idle": wx.Colour(55, 60, 70),
+                "badge_active": wx.Colour(29, 78, 216),
+                "badge_fg": wx.Colour(245, 247, 250),
+            }
+        return {
+            "bg": wx.Colour(243, 245, 248),
+            "card": wx.Colour(255, 255, 255),
+            "border": wx.Colour(216, 222, 232),
+            "header": wx.Colour(255, 255, 255),
+            "accent": wx.Colour(37, 99, 235),
+            "muted": wx.Colour(95, 107, 124),
+            "fg": wx.Colour(24, 30, 40),
+            "badge_idle": wx.Colour(232, 237, 245),
+            "badge_active": wx.Colour(37, 99, 235),
+            "badge_fg": wx.Colour(255, 255, 255),
+        }
+
+    def _make_card(self, parent: wx.Window, palette: dict[str, wx.Colour]):
+        """A subtly bordered card panel with double-buffering on Windows."""
+        border = wx.Panel(parent)
+        border.SetBackgroundColour(palette["border"])
+        inner = wx.Panel(border)
+        inner.SetBackgroundColour(palette["card"])
+        if wx.Platform == "__WXMSW__":
+            border.SetDoubleBuffered(True)
+            inner.SetDoubleBuffered(True)
+        b_sizer = wx.BoxSizer(wx.VERTICAL)
+        b_sizer.Add(inner, 1, wx.EXPAND | wx.ALL, 1)
+        border.SetSizer(b_sizer)
+        inner_sizer = wx.BoxSizer(wx.VERTICAL)
+        inner.SetSizer(inner_sizer)
+        return border, inner, inner_sizer
+
     def _build_ui(self) -> None:
         self._make_menu()
+        palette = self._ui_palette()
+        self._palette = palette
 
-        panel = wx.Panel(self)
+        root = wx.Panel(self)
+        root.SetBackgroundColour(palette["bg"])
+        if wx.Platform == "__WXMSW__":
+            root.SetDoubleBuffered(True)
+        root.SetDropTarget(_FileDropTarget(self._on_file_dropped))
+        self._root_panel = root
+
         vbox = wx.BoxSizer(wx.VERTICAL)
 
+        # ---- Header bar ----
+        header = wx.Panel(root)
+        header.SetBackgroundColour(palette["header"])
+        if wx.Platform == "__WXMSW__":
+            header.SetDoubleBuffered(True)
+        hdr_sizer = wx.BoxSizer(wx.HORIZONTAL)
+        title_lbl = wx.StaticText(header, label=APP_TITLE)
+        title_font = title_lbl.GetFont()
+        title_font.SetPointSize(title_font.GetPointSize() + 4)
+        title_font.MakeBold()
+        title_lbl.SetFont(title_font)
+        title_lbl.SetForegroundColour(palette["fg"])
+
+        self.lbl_state_badge = wx.StaticText(header, label="Ready")
+        badge_font = self.lbl_state_badge.GetFont()
+        badge_font.MakeBold()
+        self.lbl_state_badge.SetFont(badge_font)
+        self.lbl_state_badge.SetForegroundColour(palette["muted"])
+
+        self.btn_settings = wx.Button(header, label="Settin&gs")
+
+        hdr_sizer.Add(title_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, 14)
+        hdr_sizer.Add(self.lbl_state_badge, 1,
+                      wx.ALIGN_CENTER_VERTICAL | wx.LEFT, 12)
+        hdr_sizer.Add(self.btn_settings, 0,
+                      wx.ALIGN_CENTER_VERTICAL | wx.RIGHT | wx.TOP | wx.BOTTOM, 8)
+        header.SetSizer(hdr_sizer)
+        vbox.Add(header, 0, wx.EXPAND)
+        vbox.Add(wx.StaticLine(root), 0, wx.EXPAND)
+
+        content = wx.BoxSizer(wx.VERTICAL)
+
+        # ---- Card 1: Devices (Where to cast) ----
+        dev_border, dev_card, dev_box = self._make_card(root, palette)
         # A checkable list rather than a multi-selection one: arrowing
         # through a wxLB_MULTIPLE list toggles every device it passes over,
         # which makes picking one of ten a fight. Here the arrows move,
-        # space ticks, and a screen reader announces the tick state --
-        # so casting to one device stays a single keystroke and casting to
-        # a whole room is space on each.
+        # space ticks, and a screen reader announces the tick state.
         self.device_list = labelled(
-            panel, vbox, "&Devices:",
-            lambda p: wx.CheckListBox(p, choices=[]), proportion=1)
+            dev_card, dev_box, "&Devices:",
+            lambda p: wx.CheckListBox(p, choices=[], size=(-1, 125)),
+            proportion=1, border=10)
+        self.device_list.SetMinSize((-1, 110))
 
+        dev_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.btn_scan = wx.Button(dev_card, label="&Refresh")
+        self.btn_select_all = wx.Button(dev_card, label="Select a&ll")
+        self.btn_clear_ticks = wx.Button(dev_card, label="Clear tic&ks")
+        self.lbl_selection = wx.StaticText(dev_card, label="No devices found yet.")
+        self.lbl_selection.SetForegroundColour(palette["muted"])
+        dev_row.Add(self.btn_scan, 0, wx.RIGHT, 6)
+        dev_row.Add(self.btn_select_all, 0, wx.RIGHT, 6)
+        dev_row.Add(self.btn_clear_ticks, 0, wx.RIGHT, 10)
+        dev_row.Add(self.lbl_selection, 1, wx.ALIGN_CENTER_VERTICAL)
+        dev_box.Add(dev_row, 0, wx.ALL | wx.EXPAND, 10)
+        content.Add(dev_border, 1, wx.EXPAND | wx.BOTTOM, 10)
+
+        # ---- Card 2: Source (What to cast) ----
+        src_border, src_card, src_box = self._make_card(root, palette)
         # A combo box, so previously cast URLs are reachable with the arrow
         # keys instead of being retyped.
         self.url_box = labelled(
-            panel, vbox, "URL to &cast:",
-            lambda p: wx.ComboBox(p, style=wx.TE_PROCESS_ENTER))
+            src_card, src_box, "&URL or file:",
+            lambda p: wx.ComboBox(p, style=wx.TE_PROCESS_ENTER), border=10)
+        try:
+            self.url_box.SetHint(
+                "Paste a URL (YouTube, radio, stream) or drop a local file here...")
+        except Exception:
+            pass
 
-        self.btn_cast = wx.Button(panel, label="&Play")
+        src_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.btn_cast = wx.Button(src_card, label="&Play")
         self.btn_cast.SetDefault()
-        vbox.Add(self.btn_cast, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.EXPAND, 8)
+        self.btn_open_file = wx.Button(src_card, label="&Open file...")
+        self.btn_screen = wx.Button(src_card, label="Cast scr&een")
+        self.btn_window = wx.Button(src_card, label="Cast w&indow")
+        self.btn_audio = wx.Button(src_card, label="System &audio")
+        if not CAN_CAPTURE:
+            for b in (self.btn_screen, self.btn_window, self.btn_audio):
+                b.Enable(False)
+                b.SetToolTip(CAPTURE_UNSUPPORTED)
+        for idx, b in enumerate((self.btn_cast, self.btn_open_file,
+                                 self.btn_screen, self.btn_window,
+                                 self.btn_audio)):
+            src_row.Add(b, 1, wx.RIGHT if idx < 4 else 0, 6)
+        src_box.Add(src_row, 0, wx.ALL | wx.EXPAND, 10)
+        content.Add(src_border, 0, wx.EXPAND | wx.BOTTOM, 10)
+
+        # ---- Card 3: Playback & Volume ----
+        play_border, play_card, play_box = self._make_card(root, palette)
+
+        now_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.lbl_now_playing = wx.StaticText(play_card, label="Not playing.")
+        self.lbl_now_playing.SetFont(self.lbl_now_playing.GetFont().Bold())
+        self.lbl_now_playing.SetForegroundColour(palette["fg"])
+        self.lbl_time = wx.StaticText(play_card, label="00:00 / 00:00")
+        self.lbl_time.SetForegroundColour(palette["muted"])
+        now_row.Add(self.lbl_now_playing, 1, wx.ALIGN_CENTER_VERTICAL)
+        now_row.Add(self.lbl_time, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, 10)
+        play_box.Add(now_row, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.EXPAND, 10)
+
+        # Clean sliders without wx.SL_LABELS: wxMSW's SL_LABELS clips "100"
+        # and the value text and injects extra statics between label and slider.
+        self.pos_slider = labelled(
+            play_card, play_box, "Positio&n:",
+            lambda p: wx.Slider(p, value=0, minValue=0, maxValue=100,
+                                style=wx.SL_HORIZONTAL),
+            border=10)
 
         row = wx.BoxSizer(wx.HORIZONTAL)
-        self.btn_playpause = wx.Button(panel, label="Pa&use")
-        self.btn_stop = wx.Button(panel, label="S&top")
-        self.btn_back = wx.Button(panel, label="&Back 10s")
-        self.btn_fwd = wx.Button(panel, label="For&ward 10s")
-        for b in (self.btn_playpause, self.btn_stop, self.btn_back, self.btn_fwd):
-            row.Add(b, 1, wx.RIGHT, 8)
-        vbox.Add(row, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.EXPAND, 8)
+        self.btn_back = wx.Button(play_card, label="&Back 10s")
+        self.btn_playpause = wx.Button(play_card, label="Pau&se")
+        self.btn_stop = wx.Button(play_card, label="S&top")
+        self.btn_fwd = wx.Button(play_card, label="For&ward 10s")
+        for idx, b in enumerate((self.btn_back, self.btn_playpause,
+                                 self.btn_stop, self.btn_fwd)):
+            row.Add(b, 1, wx.RIGHT if idx < 3 else 0, 6)
+        play_box.Add(row, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.EXPAND, 10)
 
-        self.pos_slider = labelled(
-            panel, vbox, "P&osition in seconds:",
-            lambda p: wx.Slider(p, value=0, minValue=0, maxValue=100,
-                                style=wx.SL_HORIZONTAL | wx.SL_LABELS))
+        play_box.Add(wx.StaticLine(play_card), 0,
+                     wx.LEFT | wx.RIGHT | wx.TOP | wx.EXPAND, 10)
 
         self.vol_slider = labelled(
-            panel, vbox, "&Volume percent:",
+            play_card, play_box, "&Volume:",
             lambda p: wx.Slider(p, value=100, minValue=0, maxValue=100,
-                                style=wx.SL_HORIZONTAL | wx.SL_LABELS))
+                                style=wx.SL_HORIZONTAL),
+            border=10)
+
+        vol_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.btn_mute = wx.Button(play_card, label="&Mute")
+        self.lbl_vol_value = wx.StaticText(play_card, label="100%")
+        self.lbl_vol_value.SetForegroundColour(palette["muted"])
+        vol_row.Add(self.btn_mute, 0, wx.RIGHT, 10)
+        vol_row.Add(self.lbl_vol_value, 0, wx.ALIGN_CENTER_VERTICAL)
+        play_box.Add(vol_row, 0, wx.ALL | wx.EXPAND, 10)
+
+        content.Add(play_border, 0, wx.EXPAND)
+        vbox.Add(content, 1, wx.ALL | wx.EXPAND, 12)
+        root.SetSizer(vbox)
+
+        # Frame-level sizer guarantees `root` fills the client area on launch.
+        frame_sizer = wx.BoxSizer(wx.VERTICAL)
+        frame_sizer.Add(root, 1, wx.EXPAND)
+        self.SetSizer(frame_sizer)
 
         self.status_bar = wx.StatusBar(self)
         self.SetStatusBar(self.status_bar)
         self.status_bar.SetStatusText("Ready.")
 
-        panel.SetSizer(vbox)
+        self.Fit()
+        best = self.GetSize()
+        min_w = max(best.width, self.FromDIP(640))
+        min_h = max(best.height, self.FromDIP(580))
+        self.SetMinSize((min_w, min_h))
+        self.SetSize((max(min_w, self.FromDIP(700)), max(min_h, self.FromDIP(640))))
 
         self._acc_url_id = wx.NewIdRef()
         self.SetAcceleratorTable(wx.AcceleratorTable([
@@ -2561,6 +2764,7 @@ class MainFrame(wx.Frame):
         self.mi_copy_id = mi_copy.GetId()
         mi_mute = m.Append(wx.ID_ANY, "&Mute\tCtrl+M",
                            "Silence the receiver, keep casting")
+        self._mi_mute = mi_mute
         self.mi_mute_id = mi_mute.GetId()
         m.AppendSeparator()
         mi_settings = m.Append(wx.ID_PREFERENCES, "&Settings...\tCtrl+,",
@@ -2604,7 +2808,7 @@ class MainFrame(wx.Frame):
                       "Author: serrebidev.",
                       serrebi_links("serrebidev/Caster", "serrebi/Caster", branch="master")),
                   mi_about)
-        mb.Append(m, "&Device")
+        mb.Append(m, "&Cast")
         mb.Append(self._menu_favourites, "&Favourites")
         mb.Append(h, "&Help")
         self.SetMenuBar(mb)
@@ -2634,12 +2838,23 @@ class MainFrame(wx.Frame):
         self.url_box.Bind(wx.EVT_TEXT_ENTER, lambda e: self.play())
         self.Bind(wx.EVT_MENU, lambda e: self.open_file(),
                   id=self.mi_file_id)
+        self.btn_settings.Bind(wx.EVT_BUTTON, lambda e: self.show_settings())
+        self.btn_scan.Bind(wx.EVT_BUTTON, lambda e: self.discover())
+        self.btn_select_all.Bind(wx.EVT_BUTTON, lambda e: self._check_all_devices(True))
+        self.btn_clear_ticks.Bind(wx.EVT_BUTTON, lambda e: self._check_all_devices(False))
         self.btn_cast.Bind(wx.EVT_BUTTON, lambda e: self.play())
+        self.btn_open_file.Bind(wx.EVT_BUTTON, lambda e: self.open_file())
+        self.btn_screen.Bind(wx.EVT_BUTTON, lambda e: self.cast_screen())
+        self.btn_window.Bind(wx.EVT_BUTTON, lambda e: self.cast_window())
+        self.btn_audio.Bind(wx.EVT_BUTTON, lambda e: self.cast_audio())
         self.btn_playpause.Bind(wx.EVT_BUTTON, lambda e: self.toggle_pause())
         self.btn_stop.Bind(wx.EVT_BUTTON, lambda e: self.stop())
         self.btn_back.Bind(wx.EVT_BUTTON, lambda e: self.seek_relative(-10))
         self.btn_fwd.Bind(wx.EVT_BUTTON, lambda e: self.seek_relative(10))
+        self.btn_mute.Bind(wx.EVT_BUTTON, lambda e: self.toggle_mute())
         self.device_list.Bind(wx.EVT_LISTBOX,
+                              lambda e: self._on_device_selected())
+        self.device_list.Bind(wx.EVT_CHECKLISTBOX,
                               lambda e: self._on_device_selected())
         self.vol_slider.Bind(wx.EVT_SLIDER, self._on_volume)
         self.pos_slider.Bind(wx.EVT_SCROLL_CHANGED, self._on_seek_release)
@@ -2853,9 +3068,127 @@ class MainFrame(wx.Frame):
         if self._stopping is not None:
             self._stopping.join()
 
+    def _on_file_dropped(self, path: str) -> None:
+        if os.path.isfile(path):
+            self.url_box.SetValue(path)
+            self.cast_file(path)
+
+    def _check_all_devices(self, checked: bool) -> None:
+        count = self.device_list.GetCount()
+        for i in range(count):
+            self.device_list.Check(i, checked)
+        self._update_selection_summary()
+        if count:
+            self.set_status(
+                f"All {count} devices ticked." if checked
+                else "Cleared device ticks.")
+
+    def _update_selection_summary(self) -> None:
+        lbl = getattr(self, "lbl_selection", None)
+        dev_list = getattr(self, "device_list", None)
+        if lbl is None or dev_list is None:
+            return
+        count = dev_list.GetCount()
+        checked = list(dev_list.GetCheckedItems())
+        sel = dev_list.GetSelection()
+        if getattr(self, "btn_select_all", None) is not None:
+            self.btn_select_all.Enable(count > 0)
+        if getattr(self, "btn_clear_ticks", None) is not None:
+            self.btn_clear_ticks.Enable(len(checked) > 0)
+        if count == 0:
+            lbl.SetLabel("No devices found yet.")
+        elif len(checked) > 1:
+            lbl.SetLabel(f"{len(checked)} devices ticked (multi-room).")
+        elif len(checked) == 1:
+            lbl.SetLabel(f"1 device ticked: {dev_list.GetString(checked[0])}")
+        elif sel != wx.NOT_FOUND:
+            lbl.SetLabel(f"Selected: {dev_list.GetString(sel)}")
+        else:
+            lbl.SetLabel(f"{count} device(s) available.")
+
+    def _set_now_playing(self, text: str) -> None:
+        lbl = getattr(self, "lbl_now_playing", None)
+        if lbl is not None:
+            lbl.SetLabel(text)
+            lbl.GetParent().Layout()
+
+    def _set_time_label(self, text: str) -> None:
+        lbl = getattr(self, "lbl_time", None)
+        if lbl is not None:
+            lbl.SetLabel(text)
+            lbl.GetParent().Layout()
+
+    def _set_state_badge(self, text: str, active: bool = False) -> None:
+        badge = getattr(self, "lbl_state_badge", None)
+        if badge is None:
+            return
+        badge.SetLabel(text)
+        palette = getattr(self, "_palette", None)
+        if palette:
+            badge.SetForegroundColour(
+                palette["accent"] if active else palette["muted"])
+        badge.GetParent().Layout()
+
+    def _update_volume_label(self, level: int) -> None:
+        lbl = getattr(self, "lbl_vol_value", None)
+        if lbl is not None:
+            lbl.SetLabel("Muted" if self._muted else f"{int(level)}%")
+            lbl.GetParent().Layout()
+
+    def _update_playback_controls(self, seekable: Optional[bool] = None) -> None:
+        active = bool(self._targets) and not self._stop_flag
+        btn_stop = getattr(self, "btn_stop", None)
+        if btn_stop is not None:
+            btn_stop.Enable(active)
+        primary = self.current if active else None
+        can_pause = active and (
+            self.cast is not None
+            or self.atv is not None
+            or (primary is not None and primary.kind in ("kodi", "roku")))
+        if getattr(self, "btn_playpause", None) is not None and hasattr(
+                self.btn_playpause, "Enable"):
+            self.btn_playpause.Enable(can_pause)
+        if seekable is None:
+            can_seek = active and (
+                (self.cast is not None
+                 and not self._cast_live_loads
+                 and not self._sources)
+                or (self.atv is not None and self._air_seekable()))
+        else:
+            can_seek = active and seekable
+        for name in ("btn_back", "btn_fwd", "pos_slider"):
+            ctrl = getattr(self, name, None)
+            if ctrl is not None and hasattr(ctrl, "Enable"):
+                ctrl.Enable(can_seek)
+        if not active:
+            self._set_now_playing("Not playing.")
+            self._set_time_label("00:00 / 00:00")
+            self._set_state_badge("Ready", active=False)
+        else:
+            self._set_state_badge("Casting", active=True)
+
+    def _sync_mute_ui(self) -> None:
+        btn = getattr(self, "btn_mute", None)
+        if btn is not None:
+            btn.SetLabel("Un&mute" if self._muted else "&Mute")
+        mi = getattr(self, "_mi_mute", None)
+        if mi is not None:
+            mi.SetItemLabel("Un&mute\tCtrl+M" if self._muted else "&Mute\tCtrl+M")
+        if hasattr(self, "vol_slider"):
+            self._update_volume_label(self.vol_slider.GetValue())
+
     # ---------- discovery ----------
 
     def discover(self) -> None:
+        if getattr(self, "_discovering", False):
+            self.set_status("Already scanning...", speak=False)
+            return
+        self._discovering = True
+        btn_scan = getattr(self, "btn_scan", None)
+        if btn_scan is not None:
+            btn_scan.Enable(False)
+            btn_scan.SetLabel("Scanning...")
+        self._set_state_badge("Scanning...", active=True)
         self.set_status("Scanning...")
         threading.Thread(target=self._discover_sync, daemon=True).start()
 
@@ -3287,17 +3620,41 @@ class MainFrame(wx.Frame):
         self._ui(self._apply_devices, found)
 
     def _apply_devices(self, found: dict[str, Device]) -> None:
+        self._discovering = False
+        btn_scan = getattr(self, "btn_scan", None)
+        if btn_scan is not None:
+            btn_scan.Enable(True)
+            btn_scan.SetLabel("&Refresh")
+        # Preserve checked multi-room devices and cursor selection across rescans.
+        prev_checked = {self.device_list.GetString(i)
+                        for i in self.device_list.GetCheckedItems()}
+        prev_sel_idx = self.device_list.GetSelection()
+        prev_sel = (self.device_list.GetString(prev_sel_idx)
+                    if prev_sel_idx != wx.NOT_FOUND else "")
         # Keyed by display label only: the list box hands back a label, and
         # keeping bare names in here too meant two entries per device.
         self.devices = {dev.label: dev for dev in found.values()}
+        labels = sorted(self.devices)
         self.device_list.Clear()
-        for label in sorted(self.devices):
+        for label in labels:
             self.device_list.Append(label)
+        for pos, label in enumerate(labels):
+            if label in prev_checked:
+                self.device_list.Check(pos, True)
+        restored = False
+        if prev_sel and prev_sel in self.devices:
+            idx = self.device_list.FindString(prev_sel)
+            if idx != wx.NOT_FOUND:
+                self.device_list.SetSelection(idx)
+                restored = True
         if self._cast_dialog:
             self._cast_dialog.fill()
         self.set_status(f"{len(self.devices)} device(s).")
-        if self.settings["reselect_last_device"]:
+        if not restored and self.settings["reselect_last_device"]:
             self._reselect_last_device()
+        self._update_selection_summary()
+        if not (bool(self._targets) and not self._stop_flag):
+            self._set_state_badge(f"{len(self.devices)} device(s)", active=False)
 
     def _reselect_last_device(self) -> None:
         """Select the most recently used device that is on the network.
@@ -3414,10 +3771,7 @@ class MainFrame(wx.Frame):
             action, lambda: None)()
 
     def _on_device_selected(self) -> None:
-        # All transport controls work on all device kinds.
-        self.btn_playpause.Enable()
-        self.btn_back.Enable()
-        self.btn_fwd.Enable()
+        self._update_selection_summary()
 
     # ---------- playback ----------
 
@@ -3428,8 +3782,14 @@ class MainFrame(wx.Frame):
             self.set_status("Pick a device first.")
             return
         if not url:
-            self.set_status("Enter a URL.")
+            self.set_status("Enter a URL or choose a file.")
             self.url_box.SetFocus()
+            return
+        # If the user pasted or dropped a local file path, serve it directly
+        # instead of sending a filesystem path to a network receiver.
+        candidate = url.strip('"')
+        if os.path.isfile(candidate):
+            self.cast_file(candidate)
             return
         self.stop_silent()
         self.current = devices[0]
@@ -3440,6 +3800,9 @@ class MainFrame(wx.Frame):
         self.settings.note_device(devices[0].label)
         self._refresh_recent()
         self._cast_started = time.monotonic()
+        self._set_now_playing(
+            f"Connecting to {', '.join(d.name for d in devices)}...")
+        self._update_playback_controls()
 
         trace("play", str([d.label for d in devices]))
         radio_session = self._targets
@@ -4119,8 +4482,21 @@ class MainFrame(wx.Frame):
                         self._ui(self.set_status, f"Load failed ({reason}).")
                         self._stop_relay(relay)
                 vol = getattr(cast.status, "volume_level", None)
-                self._ui(lambda: (self.vol_slider.SetValue(round(vol * 100)) if vol else None,
-                                  self.btn_playpause.SetLabel("Pa&use")))
+                ok = bool(vid) or settled
+                live = False if vid else bool(probe["is_live"])
+
+                def _after_cast_load(v=vol, name=dev.name, ok=ok, live=live) -> None:
+                    if v is not None and hasattr(self, "vol_slider"):
+                        self._sync_volume_slider(round(v * 100))
+                    self.btn_playpause.SetLabel("Pau&se")
+                    if ok:
+                        self._set_now_playing(f"Playing on {name}.")
+                        self._update_playback_controls(seekable=not live)
+                    else:
+                        self._set_now_playing("Not playing.")
+                        self._update_playback_controls(seekable=False)
+
+                self._ui(_after_cast_load)
             except Exception as exc:
                 # A relay torn down by Stop raises here; that is not an error
                 # to announce over "Stopped."
@@ -4274,6 +4650,9 @@ class MainFrame(wx.Frame):
                     started = time.monotonic()
                     trace("air.stream.start", dev.name)
                     self._ui(self.set_status, f"Streaming to {dev.name}...")
+                    self._ui(self._set_now_playing, f"Streaming to {dev.name}.")
+                    self._ui(self._update_playback_controls,
+                             self._air_seekable())
                     _airplay_hold.set(AIRPLAY_LIVE_HOLD if source is not None
                                       else 0.0)
                     stream_task = asyncio.create_task(
@@ -4778,6 +5157,8 @@ class MainFrame(wx.Frame):
         names = ", ".join(d.name for d in devices)
         self.set_status(f"Starting {label.lower()} capture "
                         f"({formats}) for {names}...")
+        self._set_now_playing(f"Casting {label.lower()} to {names}...")
+        self._update_playback_controls(seekable=False)
 
         # Published before anything starts, and appended to as sources come
         # up: stop() pressed midway must always find a handle to every capture
@@ -4905,6 +5286,8 @@ class MainFrame(wx.Frame):
         self._cast_started = time.monotonic()
         name = os.path.basename(path)
         self.set_status(f"Serving {name}...")
+        self._set_now_playing(f"Serving {name} to {dev.name}...")
+        self._update_playback_controls()
 
         # A local file is finite, and saying so matters: probed over HTTP any
         # MPEG-TS reads as a live channel, and the live reader then fetched a
@@ -5021,7 +5404,8 @@ class MainFrame(wx.Frame):
             self._release_cast(cast)
         self._atvs.clear()
         # Paused, then stopped or replaced: the button kept saying Resume.
-        self.btn_playpause.SetLabel("Pa&use")
+        self.btn_playpause.SetLabel("Pau&se")
+        self._update_playback_controls()
 
     def _release_cast(self, cast) -> None:
         """Stop the receiver's media and close the connection, off the UI thread.
@@ -5148,10 +5532,10 @@ class MainFrame(wx.Frame):
             if status is not None and status.player_state in ("PLAYING",
                                                               "BUFFERING"):
                 self._cast_command(lambda mc: mc.pause(), "Paused.")
-                self.btn_playpause.SetLabel("&Resume")
+                self.btn_playpause.SetLabel("Resu&me")
             else:
                 self._cast_command(lambda mc: mc.play(), "Playing.")
-                self.btn_playpause.SetLabel("Pa&use")
+                self.btn_playpause.SetLabel("Pau&se")
             return
         if self.atv:
             self._airplay_pause()
@@ -5196,13 +5580,13 @@ class MainFrame(wx.Frame):
             task = self.stream_task
             if task and not task.done():
                 self.loop_thread.submit(self._cancel_stream(task))
-            self.btn_playpause.SetLabel("&Resume")
+            self.btn_playpause.SetLabel("Resu&me")
             self.set_status("Paused.")
         elif self._air_state == "paused" and self._air_wakes:
             self._air_state = "playing"
             self._air_play_t0 = time.monotonic()
             self._air_wake_all()
-            self.btn_playpause.SetLabel("Pa&use")
+            self.btn_playpause.SetLabel("Pau&se")
             self.set_status("Playing.")
 
     def _air_wake_all(self) -> None:
@@ -5259,7 +5643,7 @@ class MainFrame(wx.Frame):
         self._air_pos = target
         self._air_play_t0 = time.monotonic()
         self._air_state = "playing"
-        self.btn_playpause.SetLabel("Pa&use")
+        self.btn_playpause.SetLabel("Pau&se")
         # Wake the runners: each cancels its stream and reopens the source
         # at the new position on the same RAOP session.
         self._air_wake_all()
@@ -5279,15 +5663,19 @@ class MainFrame(wx.Frame):
         """Show the receiver's real volume without sending it back."""
         self._updating_slider = True
         try:
-            self.vol_slider.SetValue(max(0, min(100, int(level))))
-            self.settings.set("volume", int(level))
+            clamped = max(0, min(100, int(level)))
+            self.vol_slider.SetValue(clamped)
+            self._update_volume_label(clamped)
+            self.settings.set("volume", clamped)
         finally:
             self._updating_slider = False
 
     def _on_volume(self, event) -> None:
         if self._updating_slider:
             return          # we moved it to match the device, not the user
-        self.apply_volume(self.vol_slider.GetValue(), user=True)
+        val = self.vol_slider.GetValue()
+        self._update_volume_label(val)
+        self.apply_volume(val, user=True)
 
     def apply_volume(self, level: int, remember: bool = True,
                      user: bool = False) -> None:
@@ -5367,6 +5755,7 @@ class MainFrame(wx.Frame):
     def nudge_volume(self, delta: int) -> None:
         level = max(0, min(100, self.vol_slider.GetValue() + delta))
         self.vol_slider.SetValue(level)
+        self._update_volume_label(level)
         self.apply_volume(level, user=True)
         self.set_status(f"Volume {level} percent.")
 
@@ -5426,6 +5815,7 @@ class MainFrame(wx.Frame):
             self.apply_volume(0, remember=False,
                               user=not self._musiccast_targets())
             self.set_status("Muted.")
+        self._sync_mute_ui()
         # Roku has no volume API, only the remote's own keys.
         for dev in list(self._targets):
             if dev.kind == "roku":
@@ -5438,6 +5828,8 @@ class MainFrame(wx.Frame):
                                  name="roku-mute").start()
 
     def _on_seek_release(self, event) -> None:
+        if self._updating_slider:
+            return
         self._seek_slider(self.pos_slider.GetValue())
 
     def _on_seek_key(self, event) -> None:
@@ -5460,7 +5852,7 @@ class MainFrame(wx.Frame):
         if self.atv and self._air_state != "stopped":
             # AirPlay: local position tracking, ffmpeg-driven sources only.
             if self._air_seekable():
-                cur = int(self._air_current_position())
+                cur = max(0, int(self._air_current_position()))
                 dur = int(self._air_duration) if self._air_duration else 0
                 self._updating_slider = True
                 if dur:
@@ -5468,12 +5860,14 @@ class MainFrame(wx.Frame):
                 self.pos_slider.SetValue(min(cur, self.pos_slider.Max))
                 self._updating_slider = False
                 state = "Playing" if self._air_state == "playing" else "Paused"
+                clock = (f"{_format_time(cur)} / {_format_time(dur)}" if dur
+                         else _format_time(cur))
+                self._set_now_playing(f"{state}")
+                self._set_time_label(clock)
                 # Never spoken: the position changes every tick, so the
                 # repeat filter in set_status cannot catch it and NVDA would
                 # read the clock aloud every 1.5 seconds.
-                self.set_status(
-                    f"{state} — {cur}/{dur}s." if dur
-                    else f"{state} — {cur}s.", speak=False)
+                self.set_status(f"{state} — {clock}.", speak=False)
             return
         if not self.cast:
             return
@@ -5481,16 +5875,28 @@ class MainFrame(wx.Frame):
             mc = self.cast.media_controller
             st = mc.status
             state = st.player_state or "idle"
+            if state == "PAUSED":
+                self.btn_playpause.SetLabel("Resu&me")
+            elif state in ("PLAYING", "BUFFERING"):
+                self.btn_playpause.SetLabel("Pau&se")
             dur = int(st.duration) if st.duration else 0
-            cur = int(self._cast_position(st) or 0)
+            cur = max(0, int(self._cast_position(st) or 0))
             if dur:
+                clamped = min(cur, dur)
                 self._updating_slider = True
                 self.pos_slider.SetRange(0, dur)
-                self.pos_slider.SetValue(cur)
+                self.pos_slider.SetValue(clamped)
                 self._updating_slider = False
-                self.set_status(f"{state} — {cur}/{dur}s.", speak=False)
+                clock = f"{_format_time(clamped)} / {_format_time(dur)}"
+                label = state.capitalize()
+                self._set_now_playing(f"{label}")
+                self._set_time_label(clock)
+                self.set_status(f"{label} — {clock}.", speak=False)
             else:
-                self.set_status(f"{state}.", speak=False)
+                label = state.capitalize()
+                self._set_now_playing(f"{label}.")
+                self._set_time_label("Live")
+                self.set_status(f"{label}.", speak=False)
         except Exception:
             pass
 
