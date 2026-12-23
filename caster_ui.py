@@ -384,7 +384,12 @@ class CastDialog(wx.Dialog):
             row.Add(button, 0, wx.RIGHT, 8)
         box.Add(row, 0, wx.ALL, 8)
         self.SetSizerAndFit(box)
-        self.SetSize(wx.Size(520, 460))
+        self.SetMinSize(wx.Size(480, 380))
+        self.SetSize(wx.Size(540, 460))
+        if frame.IsShown():
+            self.CentreOnParent()
+        else:
+            self.CentreOnScreen()
         again.Bind(wx.EVT_BUTTON, lambda e: frame.discover())
         stop.Bind(wx.EVT_BUTTON, lambda e: self.EndModal(wx.ID_STOP))
         self.Bind(wx.EVT_CHAR_HOOK, self._on_key)
@@ -434,8 +439,11 @@ class CastDialog(wx.Dialog):
 # ---------------------------------------------------------------------------
 
 class SettingsDialog(wx.Dialog):
-    """Preferences. Every control carries a visible label, and the dialog is
-    laid out in one column so tab order matches reading order."""
+    """Preferences grouped into tabs so the dialog fits on any screen.
+
+    Every control carries a visible label created immediately before it, and
+    each tab keeps one column so tab order matches reading order.
+    """
 
     def __init__(self, parent, settings, output_devices, input_devices) -> None:
         super().__init__(parent, title="Settings",
@@ -451,112 +459,143 @@ class SettingsDialog(wx.Dialog):
             if saved and saved not in [name for _, name in pairs]:
                 pairs.append((f"{saved} (not connected)", saved))
 
-        panel = wx.Panel(self)
-        box = wx.BoxSizer(wx.VERTICAL)
-
-        quality_keys = list(QUALITY_PRESETS)
-        self._quality_keys = quality_keys
-        self.quality = labelled(
-            panel, box, "Screen capture &quality:",
-            lambda p: wx.Choice(
-                p, choices=[QUALITY_PRESETS[k]["label"] for k in quality_keys]))
-        current = settings["capture_quality"]
-        self.quality.SetSelection(
-            quality_keys.index(current) if current in quality_keys else 1)
-
-        self.output = labelled(
-            panel, box, "Capture sound &from:",
-            lambda p: wx.Choice(p, choices=[d[0] for d in self._outputs]))
-        self.output.SetSelection(self._index(self._outputs,
-                                             settings["capture_audio_device"]))
-
-        self.mic = labelled(
-            panel, box, "Mix in &microphone:",
-            lambda p: wx.Choice(p, choices=[d[0] for d in self._inputs]))
-        self.mic.SetSelection(self._index(self._inputs,
-                                          settings["capture_mic_device"]))
-
-        # Values the Yamaha spec defines, with "leave alone" first so the
-        # default changes nothing on a receiver the user has already set up.
-        self._link_controls = ["", "speed", "standard", "stability"]
-        self.link_control = labelled(
-            panel, box, "MusicCast &link control:",
-            lambda p: wx.Choice(p, choices=[
-                "Leave as the receiver has it",
-                "Speed (shallowest buffer, least delay)",
-                "Standard",
-                "Stability boost (deepest buffer)"]))
-        self.link_control.SetSelection(
-            self._pick(self._link_controls, settings["musiccast_link_control"]))
-
-        self._link_delays = ["", "audio_sync", "balanced", "lip_sync"]
-        self.link_delay = labelled(
-            panel, box, "MusicCast link audio &delay:",
-            lambda p: wx.Choice(p, choices=[
-                "Leave as the receiver has it",
-                "Audio sync (least delay)",
-                "Balanced",
-                "Lip sync (most delay)"]))
-        self.link_delay.SetSelection(
-            self._pick(self._link_delays,
-                       settings["musiccast_link_audio_delay"]))
-
-        self.offset = labelled(
-            panel, box, "&Audio delay in ms (negative delays picture):",
-            lambda p: wx.SpinCtrl(p, min=-2000, max=2000,
-                                  initial=int(settings["av_offset_ms"])))
-
-        self.sleep = labelled(
-            panel, box, "Sleep &timer in minutes (0 = off):",
-            lambda p: wx.SpinCtrl(
-                p, min=0, max=600,
-                initial=int(settings["sleep_timer_minutes"])))
-
-        self.seeds = labelled(
-            panel, box, "&Sonos IPs on other subnets, comma separated:",
-            lambda p: wx.TextCtrl(
-                p, value=", ".join(settings["sonos_seed_ips"])))
-
-        self.kodi_user = labelled(
-            panel, box, "&Kodi username:",
-            lambda p: wx.TextCtrl(p, value=settings["kodi_username"]))
-        self.kodi_pass = labelled(
-            panel, box, "Kodi &password:",
-            lambda p: wx.TextCtrl(p, value=settings["kodi_password"],
-                                  style=wx.TE_PASSWORD))
-
+        self.notebook = wx.Notebook(self)
         self.checks = {}
+
+        # ---- Tab 1: General ----
+        general_panel = wx.Panel(self.notebook)
+        general_box = wx.BoxSizer(wx.VERTICAL)
         for key, label in (
                 ("discover_on_launch", "Scan for &devices at startup"),
                 ("reselect_last_device", "Reselect the &last device"),
                 ("global_hotkeys", "System-&wide hotkeys"),
                 ("minimise_to_tray", "Close to the &notification area"),
                 ("auto_reconnect", "&Reconnect if a device drops"),
-                ("speak_status", "Speak status through N&VDA"),
+                ("speak_status", "Speak status through N&VDA")):
+            check = wx.CheckBox(general_panel, label=label)
+            check.SetValue(bool(settings[key]))
+            general_box.Add(check, 0, wx.LEFT | wx.RIGHT | wx.TOP, 10)
+            self.checks[key] = check
+
+        self.sleep = labelled(
+            general_panel, general_box, "Sleep &timer in minutes (0 = off):",
+            lambda p: wx.SpinCtrl(
+                p, min=0, max=600,
+                initial=int(settings["sleep_timer_minutes"])),
+            border=10)
+        general_box.AddSpacer(10)
+        general_panel.SetSizer(general_box)
+        self.notebook.AddPage(general_panel, "General")
+
+        # ---- Tab 2: Capture & Audio ----
+        capture_panel = wx.Panel(self.notebook)
+        capture_box = wx.BoxSizer(wx.VERTICAL)
+        quality_keys = list(QUALITY_PRESETS)
+        self._quality_keys = quality_keys
+        self.quality = labelled(
+            capture_panel, capture_box, "Screen capture &quality:",
+            lambda p: wx.Choice(
+                p, choices=[QUALITY_PRESETS[k]["label"] for k in quality_keys]),
+            border=10)
+        current = settings["capture_quality"]
+        self.quality.SetSelection(
+            quality_keys.index(current) if current in quality_keys else 1)
+
+        self.output = labelled(
+            capture_panel, capture_box, "Capture sound &from:",
+            lambda p: wx.Choice(p, choices=[d[0] for d in self._outputs]),
+            border=10)
+        self.output.SetSelection(self._index(self._outputs,
+                                             settings["capture_audio_device"]))
+
+        self.mic = labelled(
+            capture_panel, capture_box, "Mix in &microphone:",
+            lambda p: wx.Choice(p, choices=[d[0] for d in self._inputs]),
+            border=10)
+        self.mic.SetSelection(self._index(self._inputs,
+                                          settings["capture_mic_device"]))
+
+        self.offset = labelled(
+            capture_panel, capture_box,
+            "&Audio delay in ms (negative delays picture):",
+            lambda p: wx.SpinCtrl(p, min=-2000, max=2000,
+                                  initial=int(settings["av_offset_ms"])),
+            border=10)
+        capture_box.AddSpacer(10)
+        capture_panel.SetSizer(capture_box)
+        self.notebook.AddPage(capture_panel, "Capture & Audio")
+
+        # ---- Tab 3: Devices ----
+        devices_panel = wx.Panel(self.notebook)
+        devices_box = wx.BoxSizer(wx.VERTICAL)
+        # Values the Yamaha spec defines, with "leave alone" first so the
+        # default changes nothing on a receiver the user has already set up.
+        self._link_controls = ["", "speed", "standard", "stability"]
+        self.link_control = labelled(
+            devices_panel, devices_box, "MusicCast &link control:",
+            lambda p: wx.Choice(p, choices=[
+                "Leave as the receiver has it",
+                "Speed (shallowest buffer, least delay)",
+                "Standard",
+                "Stability boost (deepest buffer)"]),
+            border=10)
+        self.link_control.SetSelection(
+            self._pick(self._link_controls, settings["musiccast_link_control"]))
+
+        self._link_delays = ["", "audio_sync", "balanced", "lip_sync"]
+        self.link_delay = labelled(
+            devices_panel, devices_box, "MusicCast link audio &delay:",
+            lambda p: wx.Choice(p, choices=[
+                "Leave as the receiver has it",
+                "Audio sync (least delay)",
+                "Balanced",
+                "Lip sync (most delay)"]),
+            border=10)
+        self.link_delay.SetSelection(
+            self._pick(self._link_delays,
+                       settings["musiccast_link_audio_delay"]))
+
+        for key, label in (
                 ("musiccast_power_on", "Turn a &MusicCast receiver on to cast"),
                 ("musiccast_restore_input",
                  "Put a MusicCast receiver back on its previous &input")):
-            check = wx.CheckBox(panel, label=label)
+            check = wx.CheckBox(devices_panel, label=label)
             check.SetValue(bool(settings[key]))
-            box.Add(check, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
+            devices_box.Add(check, 0, wx.LEFT | wx.RIGHT | wx.TOP, 10)
             self.checks[key] = check
 
-        panel.SetSizer(box)
+        self.seeds = labelled(
+            devices_panel, devices_box,
+            "&Sonos IPs on other subnets, comma separated:",
+            lambda p: wx.TextCtrl(
+                p, value=", ".join(settings["sonos_seed_ips"])),
+            border=10)
 
-        # The buttons belong to the dialog, not the panel, so they go in the
-        # dialog's own sizer. Putting dialog-owned buttons inside the panel's
-        # sizer leaves them outside the panel's tab traversal, which is a
-        # dialog you cannot accept from the keyboard.
+        self.kodi_user = labelled(
+            devices_panel, devices_box, "&Kodi username:",
+            lambda p: wx.TextCtrl(p, value=settings["kodi_username"]),
+            border=10)
+        self.kodi_pass = labelled(
+            devices_panel, devices_box, "Kodi &password:",
+            lambda p: wx.TextCtrl(p, value=settings["kodi_password"],
+                                  style=wx.TE_PASSWORD),
+            border=10)
+        devices_box.AddSpacer(10)
+        devices_panel.SetSizer(devices_box)
+        self.notebook.AddPage(devices_panel, "Devices")
+
+        # The buttons belong to the dialog, not a tab panel, so they stay in
+        # the dialog's own sizer and tab traversal.
         outer = wx.BoxSizer(wx.VERTICAL)
-        outer.Add(panel, 1, wx.EXPAND)
+        outer.Add(self.notebook, 1, wx.ALL | wx.EXPAND, 8)
         buttons = self.CreateStdDialogButtonSizer(wx.OK | wx.CANCEL)
-        outer.Add(buttons, 0, wx.ALL | wx.EXPAND, 8)
+        outer.Add(buttons, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
         self.SetSizer(outer)
 
-        self.SetMinSize((460, 520))
+        self.SetMinSize((480, 420))
         outer.Fit(self)
         self.CentreOnParent()
-        self.quality.SetFocus()
+        self.notebook.SetFocus()
 
     @staticmethod
     def _index(pairs, value) -> int:
