@@ -1534,6 +1534,54 @@ CONTAINERS = {
 }
 
 
+class Mp4Padder:
+    """Fill a live MP4 up to a steady number of bytes per second.
+
+    A Chromecast starts once it holds enough bytes, not enough seconds. A
+    still screen encodes to almost nothing, so it waited 20 s to start and
+    then stayed 20 s behind. The filler is ``free`` boxes, which every MP4
+    reader skips. Encoder filler does not do it: the MP4 muxer strips what
+    Quick Sync writes.
+    """
+
+    def __init__(self, bytes_per_second: float) -> None:
+        self._rate = bytes_per_second
+        self._start = time.monotonic()
+        self._sent = 0
+        self._head = b""        # the part of a box header read so far
+        self._left = 0          # bytes of the current box still to come
+        self._media = False     # the current box is an mdat
+
+    def feed(self, data: bytes) -> bytes:
+        out = bytearray()
+        while data:
+            if not self._left:
+                need = 8 - len(self._head)
+                self._head, data = self._head + data[:need], data[need:]
+                if len(self._head) < 8:
+                    break
+                size, kind = struct.unpack(">I4s", self._head)
+                if size < 8:
+                    raise ValueError(f"unexpected MP4 box size {size}")
+                self._left, self._media = size - 8, kind == b"mdat"
+                out += self._head
+                self._head = b""
+            part, data = data[:self._left], data[self._left:]
+            self._left -= len(part)
+            out += part
+            if self._media and not self._left:
+                self._media = False
+                due = (time.monotonic() - self._start) * self._rate
+                missing = int(due) - self._sent - len(out)
+                if missing >= 8:
+                    # Never more than a second at once after a stall.
+                    missing = min(missing, int(self._rate))
+                    out += struct.pack(">I4s", missing, b"free")
+                    out += bytes(missing - 8)
+        self._sent += len(out)
+        return bytes(out)
+
+
 class ScreenSource:
     """This PC's screen (or one app window) plus its system audio, served as
     a progressive live HTTP stream.
@@ -1589,6 +1637,8 @@ class ScreenSource:
         self.httpd = None
         self._procs: set = set()
         self._procs_lock = threading.Lock()
+        #: Receiver address -> when its encode started, on the monotonic clock.
+        self.joined: dict = {}
         self._stopped = False
         self.last_error = ""
         #: Index into _window_specs(); chosen by start() before serving.
@@ -1794,6 +1844,8 @@ class ScreenSource:
                          daemon=True).start()
         with self._procs_lock:
             self._procs.add(proc)
+        padder = (Mp4Padder(float(self.bitrate.rstrip("M")) * 125_000)
+                  if self.container == "mp4" else None)
         q = self.tap.subscribe()
         feeder = threading.Thread(target=self._feed_audio, args=(proc, q),
                                   daemon=True, name="caster-live-audio")
@@ -1806,7 +1858,7 @@ class ScreenSource:
                 chunk = proc.stdout.read1(65536)
                 if not chunk:
                     break
-                write(chunk)
+                write(padder.feed(chunk) if padder else chunk)
         finally:
             self.tap.unsubscribe(q)
             with self._procs_lock:
@@ -2058,6 +2110,7 @@ class _LiveStreamHandler(http.server.BaseHTTPRequestHandler):
         if not body:
             return
         try:
+            src.joined[self.client_address[0]] = time.monotonic()
             src.pump(self.wfile.write)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
                 OSError):

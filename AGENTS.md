@@ -144,6 +144,21 @@ number smaller; the result would be faster but unreliable.
 - pychromecast's own browser misses some Cast devices (the FFM TVs here). Browse
   `_googlecast._tcp` directly and read TXT records.
 
+## Live capture delay (measured 2026-12-22, RB Room and R&B Room)
+
+- Chromecast starts on BYTES held, not seconds. Blank screen = 5 KB/s, so it
+  started 20 s late and stayed 20 s behind; a normal desktop 4.3 s. `Mp4Padder`
+  adds `free` boxes up to the set bitrate: starts in 2 s, 2.6 to 3.3 s behind.
+- Encoder filler is no substitute: the MP4 muxer strips what h264_qsv writes
+  (MPEG-TS keeps it).
+- `_keep_close` then plays at 1.2x down to `CAPTURE_LAG` (2.0; settles at 1.8).
+  1.5 ran dry on RB Room. Do not lower it without a run on a real TV.
+- AirPlay live capture skips `_raop_source`: FLAC through pyatv's byte-sized
+  buffers held seconds of quiet sound. `LivePcm` sends s16be, trims anything
+  over 0.25 s, and `AIRPLAY_LIVE_HOLD` replaces pyatv's fixed 1.5 s. On R&B
+  Room: 0.06 s waiting + 0.3 s hold, 1 gap in 2454 packets.
+- On Linux wx `GetHandle()` is the X window id. The widget is `GetGtkWidget()`.
+
 ## Connect latency - where it went, and what must not come back
 
 Was 20-30 s to first picture. Six fixed waits in series, not one slow thing.

@@ -90,6 +90,92 @@ try:
 except Exception:
     pass        # a pyatv that moved these modules has its own fix
 
+import contextvars
+
+from pyatv.protocols import raop as _raop
+from pyatv.protocols.raop.audio_source import AudioSource
+from pyatv.protocols.raop.protocols import StreamContext
+
+#: Seconds an AirPlay receiver holds sound before playing it. pyatv always
+#: asks for 1.5. PipeWire's own AirPlay output asks for 0.25.
+AIRPLAY_LIVE_HOLD = 0.3
+_airplay_hold = contextvars.ContextVar("caster_airplay_hold", default=0.0)
+
+
+def _airplay_live_compat() -> None:
+    """Teach pyatv a short hold and a source that is already raw sound."""
+    reset, open_source = StreamContext.reset, _raop.open_source
+
+    def reset_with_hold(self) -> None:
+        reset(self)
+        if _airplay_hold.get():
+            self.latency = int(_airplay_hold.get() * self.sample_rate)
+
+    async def open_any(source, *args):
+        if isinstance(source, AudioSource):
+            return source
+        return await open_source(source, *args)
+
+    StreamContext.reset, _raop.open_source = reset_with_hold, open_any
+
+
+_airplay_live_compat()
+
+
+class LivePcm(AudioSource):
+    """A live capture for AirPlay that never lets sound pile up.
+
+    The usual way is FLAC through three buffers measured in bytes. Speech is
+    a few kilobytes a second in FLAC, so those held seconds of it, and all
+    that was captured while the receiver connected stayed in the way too.
+    """
+
+    sample_rate, channels, sample_size, duration = 44100, 2, 2, 0
+    FRAME = 4
+    KEEP = int(0.08 * 44100) * FRAME        # what is left after a trim
+    MOST = int(0.25 * 44100) * FRAME        # more than this is trimmed
+
+    def __init__(self, read) -> None:
+        self._read = read
+        self._data = bytearray()
+        self._lock = threading.Lock()
+        self._ended = False
+        self._started = False
+        threading.Thread(target=self._fill, daemon=True,
+                         name="airplay-live").start()
+
+    def _fill(self) -> None:
+        try:
+            while chunk := self._read(4096):
+                with self._lock:
+                    self._data += chunk
+                    self._trim(self.MOST)
+        except (OSError, ValueError):
+            pass            # the pipe was closed under the read: stopped
+        self._ended = True
+
+    def _trim(self, most: int) -> None:
+        if len(self._data) > most:
+            extra = len(self._data) - self.KEEP
+            del self._data[:extra - extra % self.FRAME]
+
+    async def readframes(self, nframes: int) -> bytes:
+        wanted = nframes * self.FRAME
+        with self._lock:
+            if not self._started:
+                self._started = True
+                self._trim(self.KEEP)
+            if len(self._data) >= wanted:
+                frames = bytes(self._data[:wanted])
+                del self._data[:wanted]
+                return frames
+        # Nothing yet: silence keeps the receiver's clock going.
+        return self.NO_FRAMES if self._ended else bytes(wanted)
+
+    async def get_metadata(self):
+        return _raop.MediaMetadata()
+
+
 import caster_extras as ce
 import caster_linux
 from caster_extras import (
@@ -3734,6 +3820,58 @@ class MainFrame(wx.Frame):
                 break
         return options
 
+    #: How close to a screen capture a Chromecast is brought, in seconds, and
+    #: how far it may drift before that is done again. Measured on RB Room
+    #: 2026-12-22: at 1.8 s it plays without a pause; on the way to 1.5 s it
+    #: ran dry twice.
+    CAPTURE_LAG = 2.0
+    CAPTURE_LAG_DRIFT = 1.0
+    CATCH_UP_RATE = 1.2
+    CATCH_UP_LIMIT = 60.0
+
+    def _keep_close(self, mc, src, host: str, session: list) -> None:
+        """Keep a Chromecast near the live end of a screen capture.
+
+        What the receiver gathers before it starts stays between the screen
+        and the picture for the whole cast, because it plays at the speed the
+        capture arrives. So it plays a little faster until that is used up.
+        A receiver that runs dry on the way gets more room the next time.
+        """
+        lag_wanted = self.CAPTURE_LAG
+        fast_since = 0.0
+        while self._is_current(session) and src in self._sources:
+            time.sleep(0.5 if fast_since else 2.0)
+            try:
+                mc.update_status()
+                status = mc.status
+                position = status.adjusted_current_time
+                joined = src.joined.get(host)
+                if status.player_state == "BUFFERING" and fast_since:
+                    lag_wanted += 0.7
+                    lag = 0.0
+                elif (status.player_state != "PLAYING" or position is None
+                        or joined is None):
+                    continue
+                else:
+                    lag = time.monotonic() - joined - position
+                if fast_since and lag <= lag_wanted:
+                    mc.set_playback_rate(1.0)
+                    fast_since = 0.0
+                    trace("cast.capture.lag", f"{lag:.2f}s")
+                elif (fast_since
+                        and time.monotonic() - fast_since > self.CATCH_UP_LIMIT):
+                    # The receiver ignores the rate, or paused for minutes.
+                    mc.set_playback_rate(1.0)
+                    return
+                elif not fast_since and lag > lag_wanted + self.CAPTURE_LAG_DRIFT:
+                    if not (status.supported_media_commands or 0) & 8192:
+                        return              # cannot change its speed
+                    mc.set_playback_rate(self.CATCH_UP_RATE)
+                    fast_since = time.monotonic()
+            except Exception as exc:
+                # A late or lost answer: the next round asks again.
+                trace("cast.capture.lag_failed", type(exc).__name__)
+
     def _play_chromecast(self, dev: Device, url: str, mime: str = "",
                          is_live: Optional[bool] = None,
                          track: TrackMetadata | None = None) -> None:
@@ -3959,6 +4097,13 @@ class MainFrame(wx.Frame):
                         if probe["is_live"]:
                             self._cast_live_loads[dev.label] = (
                                 cast, play_url, load_mime, stream_type)
+                        capture = next(
+                            (s for s in self._sources if s.url == play_url), None)
+                        if capture is not None:
+                            threading.Thread(
+                                target=self._keep_close,
+                                args=(mc, capture, host, session),
+                                daemon=True, name="cast-keep-close").start()
                         kind = "live" if stream_type == "LIVE" else "file"
                         self._ui(self.set_status,
                                  f"Playing {kind} on {dev.name}.")
@@ -4034,8 +4179,7 @@ class MainFrame(wx.Frame):
 
         `source` is a live ScreenSource instead of a URL. RAOP carries audio
         only -- pyatv cannot mirror a screen -- so a live source contributes
-        its system audio through the same lossless streaming FLAC conversion
-        as other media, avoiding an endless WAV decoder probe.
+        its system audio, as raw sound: see LivePcm.
         """
         # AirPlay state shared with the transport handlers on the UI thread.
         self._air_kind = None          # "audio" | "video" | "youtube"
@@ -4112,8 +4256,7 @@ class MainFrame(wx.Frame):
                     start = (self._air_pos
                              if reopen and self._air_seekable() else 0.0)
                     if source is not None:
-                        stream = await self._raop_source(
-                            source.url, None, dev.label, start)
+                        stream = self._airplay_capture(source.url, dev.label)
                     else:
                         stream = await self._raop_source(
                             url, vid, dev.label, start)
@@ -4124,6 +4267,8 @@ class MainFrame(wx.Frame):
                     started = time.monotonic()
                     trace("air.stream.start", dev.name)
                     self._ui(self.set_status, f"Streaming to {dev.name}...")
+                    _airplay_hold.set(AIRPLAY_LIVE_HOLD if source is not None
+                                      else 0.0)
                     stream_task = asyncio.create_task(
                         atv.stream.stream_file(stream)
                     )
@@ -4263,6 +4408,21 @@ class MainFrame(wx.Frame):
         self._runner_fut = self.loop_thread.submit(runner())
         self._air_runner_futs.append(self._runner_fut)
         self.set_status(f"Starting to {dev.name}...")
+
+    def _airplay_capture(self, url: str, owner: str) -> LivePcm:
+        """This computer's sound from `url`, as AirPlay sends it: big-endian
+        44.1 kHz stereo, with nothing on the way that holds it back."""
+        proc = subprocess.Popen(
+            [_find_ffmpeg(), "-hide_banner", "-loglevel", "error",
+             "-analyzeduration", "0", "-probesize", "4096",
+             "-fflags", "+nobuffer", "-flags", "+low_delay",
+             "-seekable", "0", "-i", url,
+             "-af", "aresample=44100:async=1000:first_pts=0", "-ac", "2",
+             "-f", "s16be", "-flush_packets", "1", "-"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, **_no_window_kwargs())
+        self._air_ffmpeg_procs[owner] = proc
+        return LivePcm(proc.stdout.read1)
 
     async def _raop_source(self, url: str, vid: Optional[str],
                            owner: Optional[str] = None, start: float = 0.0):

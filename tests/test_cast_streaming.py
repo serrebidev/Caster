@@ -367,3 +367,150 @@ def test_a_sonos_not_stopped_is_left_alone(frame, monkeypatch, state):
     frame, source, plays = _sonos_frame(frame, monkeypatch, state)
     frame._check_sonos_reconnect(source)
     assert not plays
+
+
+class FakeReceiver:
+    """A Chromecast that starts `lag` seconds behind and obeys its speed."""
+
+    def __init__(self, clock, lag, dry_at=0.0, commands=8192):
+        self.clock, self.lag, self.dry_at = clock, lag, dry_at
+        self.rate, self.rates, self.dried = 1.0, [], 0
+        self.status = types.SimpleNamespace(
+            player_state="PLAYING", supported_media_commands=commands,
+            adjusted_current_time=0.0)
+        self.seen = clock[0]
+
+    def update_status(self):
+        self.lag -= (self.clock[0] - self.seen) * (self.rate - 1.0)
+        self.seen = self.clock[0]
+        self.status.player_state = "PLAYING"
+        if self.lag < self.dry_at:
+            self.dried += 1
+            self.lag += 0.8
+            self.status.player_state = "BUFFERING"
+        self.status.adjusted_current_time = self.clock[0] - self.lag
+
+    def set_playback_rate(self, rate):
+        self.rate = rate
+        self.rates.append(rate)
+
+
+def keep_close(monkeypatch, receiver, clock, seconds=120):
+    src = types.SimpleNamespace(joined={"tv": 0.0})
+    frame = types.SimpleNamespace(
+        _sources=[src], _is_current=lambda session: clock[0] < seconds,
+        **{name: getattr(caster.MainFrame, name) for name in (
+            "CAPTURE_LAG", "CAPTURE_LAG_DRIFT", "CATCH_UP_RATE",
+            "CATCH_UP_LIMIT")})
+    monkeypatch.setattr(caster.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(caster.time, "sleep",
+                        lambda s: clock.__setitem__(0, clock[0] + s))
+    caster.MainFrame._keep_close(frame, receiver, src, "tv", [])
+
+
+def test_a_chromecast_catches_up_with_the_screen_once(monkeypatch):
+    clock = [0.0]
+    tv = FakeReceiver(clock, 4.3)
+    keep_close(monkeypatch, tv, clock)
+    assert tv.rates == [1.2, 1.0]
+    assert 1.2 < tv.lag <= caster.MainFrame.CAPTURE_LAG
+
+
+def test_a_chromecast_that_runs_dry_gets_more_room(monkeypatch):
+    clock = [0.0]
+    tv = FakeReceiver(clock, 4.3, dry_at=1.9)
+    keep_close(monkeypatch, tv, clock)
+    assert tv.rate == 1.0
+    assert tv.dried <= 2
+
+
+def test_a_chromecast_without_speeds_is_left_alone(monkeypatch):
+    clock = [0.0]
+    tv = FakeReceiver(clock, 4.3, commands=15)
+    keep_close(monkeypatch, tv, clock)
+    assert tv.rates == []
+
+
+def live_pcm(*chunks):
+    """A LivePcm that has read `chunks` and whose capture goes on."""
+    import threading
+    pending, waiting, forever = list(chunks), threading.Event(), threading.Event()
+
+    def read(_size):
+        if pending:
+            return pending.pop(0)
+        waiting.set()
+        forever.wait(5)
+        return b""
+
+    source = caster.LivePcm(read)
+    assert waiting.wait(5)
+    return source, forever
+
+
+def test_live_airplay_sound_starts_at_the_newest_and_never_piles_up():
+    import asyncio
+    # Three seconds captured while the receiver was still connecting.
+    frames = b"".join(i.to_bytes(4, "big") for i in range(3 * 44100))
+    source, end = live_pcm(*[frames[i:i + 4096] for i in range(0, len(frames), 4096)])
+    first = asyncio.run(source.readframes(352))
+    assert len(first) == 352 * 4
+    behind = 3 * 44100 - int.from_bytes(first[:4], "big")
+    assert behind <= 0.25 * 44100
+    end.set()
+
+
+def test_live_airplay_sends_silence_while_waiting_and_ends_with_the_capture():
+    import asyncio, time
+    source, end = live_pcm()
+    assert asyncio.run(source.readframes(352)) == bytes(352 * 4)
+    end.set()
+    deadline = time.monotonic() + 5
+    while not source._ended and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert asyncio.run(source.readframes(352)) == b""
+
+
+def test_only_a_live_capture_shortens_the_airplay_hold():
+    import contextvars
+    from pyatv.protocols.raop.protocols import StreamContext
+
+    def hold(seconds):
+        caster._airplay_hold.set(seconds)
+        context = StreamContext()
+        context.reset()
+        return context.latency
+
+    run = lambda s: contextvars.copy_context().run(hold, s)
+    assert run(caster.AIRPLAY_LIVE_HOLD) == int(0.3 * 44100)
+    assert run(0.0) == 22050 + 44100
+
+
+def test_a_still_screen_still_fills_the_receivers_buffer(monkeypatch):
+    """Padding keeps the rate up, wherever the encoder's output is split."""
+    import struct
+    import caster_extras as ce
+
+    def box(kind, body):
+        return struct.pack(">I4s", 8 + len(body), kind) + body
+
+    boxes = [box(b"ftyp", b"isom"), box(b"moov", b"")]
+    for i in range(10):
+        boxes += [box(b"moof", b"m" * 20), box(b"mdat", bytes([i]) * 50)]
+    stream = b"".join(boxes)
+    clock = [0.0]
+    monkeypatch.setattr(ce.time, "monotonic", lambda: clock[0])
+    padder, out = ce.Mp4Padder(1000), b""
+    for i in range(0, len(stream), 7):
+        clock[0] += 0.05
+        out += padder.feed(stream[i:i + 7])
+    kept, at, filler = [], 0, 0
+    while at < len(out):
+        size, kind = struct.unpack(">I4s", out[at:at + 8])
+        if kind == b"free":
+            filler += size
+        else:
+            kept.append(out[at:at + size])
+        at += size
+    assert kept == boxes            # nothing of the video changed
+    assert filler and 0.9 <= len(out) / (clock[0] * 1000) <= 1.0

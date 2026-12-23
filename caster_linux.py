@@ -11,6 +11,7 @@ here where Windows uses gdigrab and WASAPI.
 
 from __future__ import annotations
 
+import ctypes
 import itertools
 import json
 import os
@@ -399,6 +400,34 @@ def show_window(xid: int) -> None:
                 x.activate(xid)
             time.sleep(0.1)
     raise RuntimeError("the window is minimized")
+
+
+def name_control(control, name: str) -> None:
+    """Give the part of a control that takes the focus its accessible name.
+
+    wx puts a list inside a scrolled window and names neither, so a screen
+    reader said "table" and not which one.
+    """
+    if not IS_LINUX:
+        return
+    try:
+        gtk = ctypes.CDLL("libgtk-3.so.0")
+        atk = ctypes.CDLL("libatk-1.0.so.0")
+        gobject = ctypes.CDLL("libgobject-2.0.so.0")
+        gobject.g_type_check_instance_is_a.argtypes = (
+            ctypes.c_void_p, ctypes.c_size_t)
+        gtk.gtk_scrolled_window_get_type.restype = ctypes.c_size_t
+        for call in (gtk.gtk_bin_get_child, gtk.gtk_widget_get_accessible):
+            call.argtypes, call.restype = (ctypes.c_void_p,), ctypes.c_void_p
+        atk.atk_object_set_name.argtypes = (ctypes.c_void_p, ctypes.c_char_p)
+        widget = int(control.GetGtkWidget())
+        if gobject.g_type_check_instance_is_a(
+                widget, gtk.gtk_scrolled_window_get_type()):
+            widget = gtk.gtk_bin_get_child(widget)
+        atk.atk_object_set_name(gtk.gtk_widget_get_accessible(widget),
+                                name.encode())
+    except (OSError, AttributeError, TypeError, ValueError):
+        pass        # the visible label still stands before it
 
 
 def focus_own_window(title: str) -> None:

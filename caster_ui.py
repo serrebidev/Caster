@@ -145,6 +145,8 @@ def labelled(parent, sizer, text: str, build, proportion: int = 0,
     if wx.Platform == "__WXMSW__":
         control._accessible = _NamedAccessible(name)
         control.SetAccessible(control._accessible)
+    else:
+        caster_linux.name_control(control, name)
     sizer.Add(control, proportion,
               wx.LEFT | wx.RIGHT | wx.EXPAND | (wx.TOP if not text else 0),
               border)
