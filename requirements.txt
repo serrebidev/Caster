@@ -10,7 +10,7 @@ miniaudio>=1.73
 zeroconf>=0.151.5
 yt-dlp>=2026.12.12
 # WASAPI loopback: Windows only.
-pyaudiowpatch>=0.2.12.8; sys_platform == "win32"
+pyaudiowpatch>=0.2.12.9; sys_platform == "win32"
 # Sonos. Optional: without it every other protocol still works and Sonos
 # speakers simply do not appear in the device list.
 soco>=0.31.4
