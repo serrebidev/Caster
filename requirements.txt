@@ -6,7 +6,7 @@ dbus-next>=0.2.3; platform_system == "Linux"
 python-xlib>=0.33; platform_system == "Linux"
 pychromecast>=14.0.10
 pyatv>=0.18.0
-miniaudio>=1.71
+miniaudio>=1.73
 zeroconf>=0.151.5
 yt-dlp>=2026.8.19
 # WASAPI loopback: Windows only.
