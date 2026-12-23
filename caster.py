@@ -200,11 +200,19 @@ def trace(event: str, detail: str = "") -> None:
 DISCOVER_SECONDS = 5
 
 YT_ID_RE = re.compile(
-    r"(?:v=|youtu\.be/|/shorts/|/embed/)([A-Za-z0-9_-]{6,})"
+    r"(?:[?&]v=|youtu\.be/|/shorts/|/embed/|/live/)([A-Za-z0-9_-]{6,})"
 )
 
 
 def youtube_id(url: str) -> Optional[str]:
+    try:
+        host = (urllib.parse.urlsplit(
+            url if "://" in url else "//" + url).hostname or "").lower()
+    except ValueError:
+        return None
+    # `song.mp3?v=1700000000` is a cache-buster, not a video id.
+    if not re.fullmatch(r"(.+\.)?(youtube(-nocookie)?\.com|youtu\.be)", host):
+        return None
     m = YT_ID_RE.search(url)
     return m.group(1) if m else None
 
@@ -366,6 +374,30 @@ def _native_hls_url(url: str) -> Optional[str]:
     return None
 
 
+def _hls_is_live(url: str) -> bool:
+    """Whether an HLS playlist is still growing. Unreadable counts as live.
+
+    A finished playlist ends with ENDLIST. A master playlist never does, so
+    its first variant is what answers.
+    """
+    try:
+        for _ in range(2):
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "caster/1.0"})
+            with urllib.request.urlopen(
+                    req, timeout=PROBE_ATTEMPT_TIMEOUT) as response:
+                text = response.read(4 << 20).decode("utf-8", "replace")
+                url = response.geturl()
+            if "#EXT-X-STREAM-INF" not in text:
+                return "#EXT-X-ENDLIST" not in text
+            url = urllib.parse.urljoin(url, next(
+                line.strip() for line in text.splitlines()
+                if line.strip() and not line.startswith("#")))
+    except Exception:
+        pass
+    return True
+
+
 def probe_media(url: str) -> dict:
     """Probe a URL for content type, audio-ness and live-ness.
 
@@ -431,7 +463,9 @@ def probe_media(url: str) -> dict:
         # Enough bytes to prove a packet stride is enough to decide on, and
         # a URL that really is not MPEG-TS answers in full first time, so
         # this costs one request for everything that is working.
-        if len(head) >= 3 * 188 + 1:
+        # A playlist is complete however short it is: retrying a 200-byte
+        # one spent 4.5 s of sleeps before every such cast.
+        if len(head) >= 3 * 188 + 1 or b"#EXTM3U" in head[:16]:
             break
         if attempt < 4:
             # 503s arrive in clusters, but a retry has no value once the
@@ -440,10 +474,14 @@ def probe_media(url: str) -> dict:
             if remaining <= 0:
                 break
             time.sleep(min(0.3 * 2 ** attempt, remaining))
-    if ct in ("application/vnd.apple.mpegurl", "application/x-mpegurl"):
-        result["mime"] = ct
+    if (ct in ("application/vnd.apple.mpegurl", "application/x-mpegurl")
+            or (b"#EXTM3U" in head[:16] and b"#EXT-X-" in head)):
+        # The body counts too: plenty of servers call HLS audio/x-mpegurl.
+        result["mime"] = "application/vnd.apple.mpegurl"
         result["is_audio"] = False
-        result["is_live"] = True
+        # A finished video called live was reloaded by the watchdog each time
+        # it ended: it looped on RB Room until Stop.
+        result["is_live"] = _hls_is_live(url)
         return result
     is_audio = None
     if _looks_like_mpegts(head):
@@ -458,7 +496,10 @@ def probe_media(url: str) -> dict:
     elif head.startswith(b"RIFF") and head[8:12] == b"WAVE":
         is_audio, mime = True, "audio/wav"
     elif head[4:8] == b"ftyp":
-        is_audio, mime = False, "video/mp4"
+        # An .m4a is an MP4 with no picture; an amplifier refuses video/mp4.
+        is_audio = (head[8:12] in (b"M4A ", b"M4B ")
+                    or ct in ("audio/mp4", "audio/x-m4a"))
+        mime = "audio/mp4" if is_audio else "video/mp4"
     elif ct in _CT_AUDIO:
         is_audio, mime = True, ct
     elif ct in _CT_VIDEO:
@@ -589,9 +630,8 @@ def _pick_h264_encoder_locked() -> str:
     return best
 
 
-def _probe_codecs(url: str, timeout: float = 8.0) -> list:
-    """Return codec names for the URL's streams (video first). Parses the
-    `ffmpeg -i` banner. Empty list on failure.
+def _ffmpeg_banner(url: str, timeout: float = 8.0) -> str:
+    """What `ffmpeg -i` says about a source; empty on failure.
 
     Bounded twice over, because this runs in the connect path. ffmpeg is told
     how little of the stream to inspect -- the defaults spend five seconds
@@ -599,7 +639,6 @@ def _probe_codecs(url: str, timeout: float = 8.0) -> list:
     it stops talking. A server that accepts the connection and then goes
     quiet would otherwise block this read with no timeout at all.
     """
-    import re as _re
     import subprocess as _sp
     args = [_find_ffmpeg(), "-hide_banner",
             "-analyzeduration", "2000000", "-probesize", "2000000",
@@ -612,10 +651,22 @@ def _probe_codecs(url: str, timeout: float = 8.0) -> list:
     except _sp.TimeoutExpired as exc:
         raw = exc.stderr or b""     # whatever it managed before the kill
     except OSError:
-        return []
-    banner = raw.decode("utf-8", "replace") if raw else ""
+        return ""
+    return raw.decode("utf-8", "replace") if raw else ""
+
+
+def _probe_duration(url: str) -> float:
+    """Length of a finite source in seconds, 0.0 when it does not say."""
+    m = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", _ffmpeg_banner(url))
+    return (int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])) if m else 0.0
+
+
+def _probe_codecs(url: str, timeout: float = 8.0) -> list:
+    """Return codec names for the URL's streams (video first). Empty list on
+    failure."""
+    banner = _ffmpeg_banner(url, timeout)
     codecs = []
-    for m in _re.finditer(
+    for m in re.finditer(
             r"Stream #0:\d+\S*\[?[^:]*\]?: (Video|Audio): (\w+)", banner):
         c = m.group(2).lower()
         if c not in codecs:
@@ -695,6 +746,9 @@ class TsSource(threading.Thread):
     PROBE = 32 << 10
     CHUNK = 64 << 10
     RECONNECT_DELAY = 0.2
+    #: Ceiling for connections that deliver nothing. At a flat 0.2 s a server
+    #: answering 403 was asked again five times a second, indefinitely.
+    RECONNECT_DELAY_MAX = 5.0
     OPEN_TIMEOUT = 15
 
     def __init__(self, url: str, sink: _Sink) -> None:
@@ -708,6 +762,7 @@ class TsSource(threading.Thread):
         #: missing or doubled at the join.
         self._forward_lock = threading.Lock()
         self._response = None
+        self._received = False
         self.reconnects = 0     # diagnostics
         self.deduped = 0        # bytes of replay dropped (diagnostics)
 
@@ -723,14 +778,22 @@ class TsSource(threading.Thread):
         is: ffmpeg is not the thing holding the socket any more.
         """
         response, self._response = self._response, None
-        if response is not None:
+        if response is None:
+            return
+        try:
+            # Not close(): that waits for the read in progress on the reader
+            # thread. Stop froze the window for 13.5 s on a quiet server.
+            response.fp.raw._sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
             try:
                 response.close()
             except Exception:
                 pass
 
     def run(self) -> None:
+        delay = self.RECONNECT_DELAY
         while not self._stop_event.is_set():
+            self._received = False
             try:
                 self._one_connection()
             except Exception as exc:
@@ -738,7 +801,9 @@ class TsSource(threading.Thread):
             if self._stop_event.is_set():
                 break
             self.reconnects += 1
-            self._stop_event.wait(self.RECONNECT_DELAY)
+            delay = (self.RECONNECT_DELAY if self._received
+                     else min(delay * 2, self.RECONNECT_DELAY_MAX))
+            self._stop_event.wait(delay)
 
     def _one_connection(self) -> None:
         request = urllib.request.Request(
@@ -752,6 +817,7 @@ class TsSource(threading.Thread):
                 if not chunk:
                     break
                 first += chunk
+            self._received = bool(first)
             skip = self._overlap(first)
             if skip:
                 self.deduped += skip
@@ -2281,6 +2347,11 @@ class MainFrame(wx.Frame):
         self._mc_epoch = 0
         self._tray = None
         self._cast_dialog = None
+        #: The thread telling receivers to stop; the next cast waits for it,
+        #: or a late stop would end the new playback.
+        self._stopping: Optional[threading.Thread] = None
+        #: Everything exit has to let finish. See _teardown.
+        self._teardown_threads: list = []
 
         self.settings = Settings()
         self._install_grabber_cache()
@@ -2485,9 +2556,13 @@ class MainFrame(wx.Frame):
         self.device_list.Bind(wx.EVT_LISTBOX,
                               lambda e: self._on_device_selected())
         self.vol_slider.Bind(wx.EVT_SLIDER, self._on_volume)
-        self.pos_slider.Bind(wx.EVT_SCROLL_THUMBRELEASE, self._on_seek_release)
         self.pos_slider.Bind(wx.EVT_SCROLL_CHANGED, self._on_seek_release)
-        self.pos_slider.Bind(wx.EVT_KEY_UP, self._on_seek_key)
+        if sys.platform != "win32":
+            # Windows sends CHANGED for keys and mouse alike; binding these
+            # as well there sent every seek twice.
+            self.pos_slider.Bind(wx.EVT_SCROLL_THUMBRELEASE,
+                                 self._on_seek_release)
+            self.pos_slider.Bind(wx.EVT_KEY_UP, self._on_seek_key)
 
     # ---------- helpers ----------
 
@@ -2573,7 +2648,7 @@ class MainFrame(wx.Frame):
                     wx.YES_NO | wx.YES_DEFAULT | wx.ICON_INFORMATION,
                     self) == wx.YES:
                 wx.LaunchDefaultBrowser(
-                    f"https://github.com/{caster_update.REPOSITORY}/releases/latest")
+                    "https://github.com/serrebidev/Caster/releases/latest")
             return
         answer = wx.MessageBox(
             f"Caster {version} is available. Download and install it?\n\n"
@@ -2667,6 +2742,31 @@ class MainFrame(wx.Frame):
         # surfaced as "Cast error" with the real failure nowhere in sight.
         wx.CallAfter(fn, *args, **kwargs)
 
+    def _is_current(self, session: list) -> bool:
+        """Whether `session` (a cast's _targets list) is still the live cast.
+
+        _stop_flag alone cannot say: the next cast clears it again, and a
+        worker left over from the previous one then carried on.
+        """
+        return not self._stop_flag and self._targets is session
+
+    def _if_current(self, session: list, fn, *args) -> None:
+        if self._is_current(session):
+            fn(*args)
+
+    def _teardown(self, target, name: str) -> threading.Thread:
+        """Run cleanup off the UI thread, and let exit wait for it: a daemon
+        thread dies with the process, so its work was lost on Quit."""
+        thread = threading.Thread(target=target, daemon=True, name=name)
+        self._teardown_threads = [
+            t for t in self._teardown_threads if t.is_alive()] + [thread]
+        thread.start()
+        return thread
+
+    def _wait_stopping(self) -> None:
+        if self._stopping is not None:
+            self._stopping.join()
+
     # ---------- discovery ----------
 
     def discover(self) -> None:
@@ -2713,12 +2813,6 @@ class MainFrame(wx.Frame):
             if not host:
                 return
             fn = props.get("fn") or name.split(".")[0]
-            device = Device("chromecast", fn, {
-                "host": host,
-                "port": info.port or 8009,
-                "uuid": props.get("id") or uuidlib.uuid4().hex,
-                "model": props.get("md") or "Chromecast",
-            })
             with lock:
                 if name in done:
                     return
@@ -2728,7 +2822,13 @@ class MainFrame(wx.Frame):
                 key = fn
                 if key in found:
                     key = f"{fn} ({host})"
-                found[key] = device
+                # The list is keyed by label, so the name has to differ too.
+                found[key] = Device("chromecast", key, {
+                    "host": host,
+                    "port": info.port or 8009,
+                    "uuid": props.get("id") or uuidlib.uuid4().hex,
+                    "model": props.get("md") or "Chromecast",
+                })
 
         class _Listener:
             def add_service(self, zc_, type_, name):
@@ -2955,8 +3055,7 @@ class MainFrame(wx.Frame):
                     except Exception:
                         pass
                     time.sleep(1.5)
-        threading.Thread(target=worker, daemon=True,
-                         name="musiccast-restore").start()
+        self._teardown(worker, "musiccast-restore")
 
     def _group_musiccast(self, devices: list) -> list:
         """Link several MusicCast units so one stream feeds them all in sync.
@@ -2977,7 +3076,7 @@ class MainFrame(wx.Frame):
         try:
             server = musiccast_group(hosts)
         except Exception as exc:
-            self.set_status(f"MusicCast grouping failed: {exc}")
+            self._ui(self.set_status, f"MusicCast grouping failed: {exc}")
             return devices
         self._mc_grouped = list(hosts)
         keep = [d for d in mains if d.musiccast["host"] == server] or mains[:1]
@@ -3255,8 +3354,6 @@ class MainFrame(wx.Frame):
         self.settings.note_device(devices[0].label)
         self._refresh_recent()
         self._cast_started = time.monotonic()
-        devices = self._group_musiccast(self._group_sonos(devices))
-        self._targets = list(devices)
 
         trace("play", str([d.label for d in devices]))
         radio_session = self._targets
@@ -3268,12 +3365,17 @@ class MainFrame(wx.Frame):
             # screen reader that has gone quiet at the exact moment the user
             # is waiting to hear what happened. Dispatch goes back to the UI
             # thread, where the protocol handlers expect to be called.
-            self._musiccast_prepare(devices)
+            self._wait_stopping()
+            if not self._is_current(radio_session):
+                return
+            grouped = self._group_musiccast(self._group_sonos(devices))
+            radio_session[:] = grouped
+            self._musiccast_prepare(grouped)
 
             def dispatch() -> None:
-                if self._stop_flag or self._targets is not radio_session:
+                if not self._is_current(radio_session):
                     return
-                for dev in devices:
+                for dev in grouped:
                     self._dispatch(dev, url, radio_session=radio_session)
 
             self._ui(dispatch)
@@ -3292,7 +3394,7 @@ class MainFrame(wx.Frame):
         try:
             coordinator_ip = sonos_group([d.key["ip"] for d in sonos])
         except Exception as exc:
-            self.set_status(f"Sonos grouping failed: {exc}")
+            self._ui(self.set_status, f"Sonos grouping failed: {exc}")
             return devices
         keep = [d for d in sonos if d.key["ip"] == coordinator_ip] or sonos[:1]
         return [d for d in devices if d.kind != "sonos"] + keep
@@ -3420,6 +3522,8 @@ class MainFrame(wx.Frame):
         itself; probing a live capture would spawn a second encoder just to
         read the first few bytes and then throw it away.
         """
+        session = self._targets
+
         def worker() -> None:
             relay = None
             try:
@@ -3429,6 +3533,8 @@ class MainFrame(wx.Frame):
                 probe = probe_media(url)
                 if is_live is not None:
                     probe["is_live"] = is_live
+                if not self._is_current(session):
+                    return
                 if probe["mime"] == "video/mp2t":
                     relay = self._make_relay(url,
                                              live=bool(probe["is_live"]))
@@ -3443,6 +3549,9 @@ class MainFrame(wx.Frame):
                         relay = self._make_relay(url)  # may fail: not media
                         self._keep_relay(relay)
                         play_url = relay.start()
+                if not self._is_current(session):
+                    self._stop_relay(relay)     # stopped during the prime
+                    return
                 # The relay republishes the source as HLS, so what the
                 # renderer is being handed is a playlist, not the probed type.
                 self._upnp_push(
@@ -3451,9 +3560,10 @@ class MainFrame(wx.Frame):
                     else "application/vnd.apple.mpegurl",
                     title, track)
             except Exception as exc:
-                message = f"UPnP error: {exc}"
-                self._ui(self.set_status, message)
-                self._stop_relay(relay)
+                if self._is_current(session):
+                    self._ui(self.set_status, f"UPnP error: {exc}")
+                if relay is not None:
+                    self._stop_relay(relay)
         threading.Thread(target=worker, daemon=True).start()
         self.set_status(f"Connecting to {dev.name}...")
 
@@ -3633,6 +3743,8 @@ class MainFrame(wx.Frame):
         generating itself: probing a live capture would spawn a second
         encoder just to read its first bytes and then throw it away.
         """
+        session = self._targets
+
         def worker() -> None:
             relay = None
             try:
@@ -3653,9 +3765,17 @@ class MainFrame(wx.Frame):
                 cast = pychromecast.Chromecast(
                     ci, zconf=self._cast_zeroconf(), tries=3, timeout=15,
                 )
-                cast.wait(20)
+                try:
+                    cast.wait(20)
+                except Exception:
+                    # Left alone, its socket thread connects later and stays.
+                    try:
+                        cast.disconnect(timeout=0)
+                    except Exception:
+                        pass
+                    raise
                 trace("cast.connected", f"{dev.name} app={cast.app_id}")
-                if self._stop_flag:
+                if not self._is_current(session):
                     # Stop was pressed while this was connecting. Publishing
                     # the connection now would put a live cast back on the
                     # frame that stop_silent has already cleared: nothing
@@ -3680,7 +3800,7 @@ class MainFrame(wx.Frame):
 
                 def abandoned() -> bool:
                     # Stop, or a newer cast to this receiver, replaced this one.
-                    return (self._stop_flag
+                    return (not self._is_current(session)
                             or self._casts.get(dev.label) is not cast)
 
                 vid = youtube_id(url)
@@ -3785,7 +3905,7 @@ class MainFrame(wx.Frame):
                                        f"prev_session={before}")
                     settled = self._await_playing(mc, before)
                     trace("cast.settled", str(settled))
-                    if not settled and native_url and not self._stop_flag:
+                    if not settled and native_url and not abandoned():
                         # A valid provider playlist can still be incompatible
                         # with this receiver. Retain the original TS route.
                         trace("cast.native_hls.fallback", "receiver did not start")
@@ -3799,7 +3919,7 @@ class MainFrame(wx.Frame):
                         mc.play_media(play_url, load_mime, stream_type=stream_type,
                                       **self._cast_load_options(play_url, track))
                         settled = self._await_playing(mc, before)
-                    if not settled:
+                    if not settled and not abandoned():
                         # Load rejected; flip stream type and retry once.
                         stream_type = ("BUFFERED" if stream_type == "LIVE"
                                        else "LIVE")
@@ -3831,9 +3951,12 @@ class MainFrame(wx.Frame):
                             play_url, load_mime, stream_type=stream_type,
                             **self._cast_load_options(play_url, track))
                         settled = self._await_playing(mc, before)
+                    if abandoned():
+                        if relay is not None:
+                            self._stop_relay(relay)
+                        return
                     if settled:
-                        if (probe["is_live"] and not self._stop_flag
-                                and self._casts.get(dev.label) is cast):
+                        if probe["is_live"]:
                             self._cast_live_loads[dev.label] = (
                                 cast, play_url, load_mime, stream_type)
                         kind = "live" if stream_type == "LIVE" else "file"
@@ -3844,15 +3967,17 @@ class MainFrame(wx.Frame):
                         self._ui(self.set_status, f"Load failed ({reason}).")
                         self._stop_relay(relay)
                 vol = getattr(cast.status, "volume_level", None)
-                self._ui(lambda: (self.vol_slider.SetValue(int(vol * 100)) if vol else None,
+                self._ui(lambda: (self.vol_slider.SetValue(round(vol * 100)) if vol else None,
                                   self.btn_playpause.SetLabel("Pa&use")))
             except Exception as exc:
                 # A relay torn down by Stop raises here; that is not an error
                 # to announce over "Stopped."
-                if not self._stop_flag:
-                    self._ui(self.set_status, f"Cast error: {exc}")
+                if self._is_current(session):
+                    self._ui(self.set_status,
+                             f"Cast error: {str(exc) or type(exc).__name__}")
                 # Playback never started; don't leave the relay running.
-                self._stop_relay(relay)
+                if relay is not None:
+                    self._stop_relay(relay)
 
         threading.Thread(target=worker, daemon=True, name="cast-play").start()
         self.set_status(f"Connecting to {dev.name}...")
@@ -3925,6 +4050,7 @@ class MainFrame(wx.Frame):
             atv = None
             stream_task = None
             probe_job = None
+            duration_job = None     # held so it is not collected mid-run
             wake = asyncio.Event()
             shutdown = asyncio.Event()
             self._air_wakes[dev.label] = wake
@@ -3967,6 +4093,15 @@ class MainFrame(wx.Frame):
                     # Radio is live too: it must reopen at the edge when the
                     # server drops it, not end as "Finished.".
                     self._air_is_live = bool(probe["is_live"])
+                    if not self._air_is_live:
+                        # For the position slider, which otherwise stopped at
+                        # 100 s. Alongside the stream, never before it.
+                        async def duration() -> None:
+                            found = await asyncio.to_thread(
+                                _probe_duration, url)
+                            if self._air_wakes.get(dev.label) is wake:
+                                self._air_duration = found
+                        duration_job = asyncio.create_task(duration())
 
                 # Stream/restart loop: pause cancels the stream task and waits
                 # on `wake` while KEEPING the RAOP session alive; resume/seek
@@ -4108,6 +4243,8 @@ class MainFrame(wx.Frame):
                     self.atv = next(iter(self._atvs.values()), None)
                     if self.atv is None:
                         self._air_state = "stopped"
+                if duration_job is not None:
+                    duration_job.cancel()
                 if probe_job is not None:
                     if not probe_job.done():
                         probe_job.cancel()
@@ -4449,25 +4586,27 @@ class MainFrame(wx.Frame):
             self.set_status("Pick a device first.")
             return
         self.stop_silent()
-        devices = self._group_musiccast(self._group_sonos(devices))
         self.current = devices[0]
-        self._targets = list(devices)
+        session = self._targets = list(devices)
         self._stop_flag = False
 
-        # AirPlay reads the capture tap directly rather than over HTTP, so it
-        # needs a source to exist but not a stream to be served.
-        airplay = [d for d in devices if d.kind == "airplay"]
-        by_container: dict = {}
-        for dev in devices:
-            # A follower zone is fed by the unit's main zone, already woken
-            # and aimed by _musiccast_prepare. It needs no stream of its own.
-            if dev.kind in ("airplay", "musiccast"):
-                continue
-            by_container.setdefault(
-                self._capture_container(dev, audio_only), []).append(dev)
-        if airplay and not by_container:
-            by_container["wav"] = []
+        def by_format(devices: list) -> dict:
+            groups: dict = {}
+            for dev in devices:
+                # A follower zone is fed by the unit's main zone, already
+                # woken and aimed by _musiccast_prepare. It needs no stream
+                # of its own.
+                if dev.kind in ("airplay", "musiccast"):
+                    continue
+                groups.setdefault(
+                    self._capture_container(dev, audio_only), []).append(dev)
+            # AirPlay reads the capture tap directly rather than over HTTP,
+            # so it needs a source to exist but not a stream to be served.
+            if not groups and any(d.kind == "airplay" for d in devices):
+                groups["wav"] = []
+            return groups
 
+        by_container = by_format(devices)
         formats = ", ".join(sorted(by_container)) or "audio"
         names = ", ".join(d.name for d in devices)
         self.set_status(f"Starting {label.lower()} capture "
@@ -4489,9 +4628,14 @@ class MainFrame(wx.Frame):
         def worker() -> None:
             # Same reason as play(): this talks to the receiver over HTTP, so
             # it belongs on the worker and not on the UI thread.
-            self._musiccast_prepare(devices)
+            self._wait_stopping()
+            if not self._is_current(session):
+                return
+            grouped = self._group_musiccast(self._group_sonos(devices))
+            session[:] = grouped
+            self._musiccast_prepare(grouped)
             watched = []
-            for container, group in by_container.items():
+            for container, group in by_format(grouped).items():
                 try:
                     src = self._capture_source(container, hwnd, capture_pid)
                     # Nothing will connect to a source that only exists to
@@ -4503,29 +4647,36 @@ class MainFrame(wx.Frame):
                     # choose to widen it.
                     for done in started:
                         done.stop()
-                    self._ui(self._offer_audio_fallback, label, hwnd, str(exc),
+                    self._ui(self._if_current, session,
+                             self._offer_audio_fallback, label, hwnd, str(exc),
                              devices)
                     return
                 except Exception as exc:
                     for done in started:
                         done.stop()
-                    message = f"Capture failed: {exc}"
-                    self._ui(self.set_status, message)
+                    self._ui(self._if_current, session, self.set_status,
+                             f"Capture failed: {exc}")
                     return
                 started.append(src)
-                if self._stop_flag:
+                if not self._is_current(session):
+                    # Nothing else holds this source any more. Left running,
+                    # it kept capturing and serving this PC's sound with Stop
+                    # unable to reach it.
                     for done in started:
                         done.stop()
                     return
                 for dev in group:
-                    self._ui(self._dispatch, dev, src.url, src.mime, True,
+                    self._ui(self._if_current, session, self._dispatch,
+                             dev, src.url, src.mime, True,
                              f"{APP_TITLE}: {label}")
                 if group:
                     watched.append(src)
             self._cast_started = time.monotonic()
-            for dev in airplay:
-                self._ui(self._play_airplay, dev, "", started[0])
-            for dev in devices:
+            for dev in grouped:
+                if dev.kind == "airplay":
+                    self._ui(self._if_current, session,
+                             self._play_airplay, dev, "", started[0])
+            for dev in grouped:
                 self.settings.note_device(dev.label)
             # The receiver's own connection is what proves the chain works.
             # Waiting on it here rather than before dispatch means the check
@@ -4581,7 +4732,7 @@ class MainFrame(wx.Frame):
         self._file_server = server
         # Without a target, volume changes reached nothing but a Cast or
         # AirPlay session, and MusicCast input/volume handling never ran.
-        self._targets = [dev]
+        session = self._targets = [dev]
         self._stop_flag = False
         self._cast_started = time.monotonic()
         name = os.path.basename(path)
@@ -4592,7 +4743,7 @@ class MainFrame(wx.Frame):
         # 2.8 MB .m2ts, reconnected every 0.2 s, discarded each full copy as
         # a replay, and the Cast never started.
         def route(track: TrackMetadata | None = None) -> None:
-            if self._stop_flag:
+            if not self._is_current(session):
                 return
             if track and track.artwork:
                 server.artwork = (track.artwork_mime, track.artwork)
@@ -4619,9 +4770,11 @@ class MainFrame(wx.Frame):
 
         read_tags = (server.mime.startswith("audio/")
                      and dev.kind in {"chromecast", "upnp", "sonos", "roku"})
-        if read_tags or dev.musiccast:
+        stopping = self._stopping is not None and self._stopping.is_alive()
+        if read_tags or dev.musiccast or stopping:
             # Read optional tags and prepare MusicCast away from the UI thread.
             def prepare() -> None:
+                self._wait_stopping()
                 track = read_local_track(path) if read_tags else None
                 if dev.musiccast:
                     self._musiccast_prepare([dev])
@@ -4655,24 +4808,34 @@ class MainFrame(wx.Frame):
         # Every device that was being cast to, not just the primary one:
         # otherwise a multi-room cast leaves the other speakers running with
         # nothing left to feed them.
+        stops = []
         for dev in (self._targets or ([self.current] if self.current else [])):
-            try:
-                if dev.kind == "upnp":
-                    upnp_stop(dev.key["control_url"])
-                elif dev.kind == "sonos":
-                    sonos_stop(dev.key["ip"])
-                elif dev.kind == "roku":
-                    roku_stop(dev.key["base"])
-                elif dev.kind == "kodi":
-                    kodi_stop(dev.key["base"], self._kodi_auth())
-            except Exception:
-                pass
+            if dev.kind == "upnp":
+                stops.append((upnp_stop, dev.key["control_url"]))
+            elif dev.kind == "sonos":
+                stops.append((sonos_stop, dev.key["ip"]))
+            elif dev.kind == "roku":
+                stops.append((roku_stop, dev.key["base"]))
+            elif dev.kind == "kodi":
+                stops.append((kodi_stop, dev.key["base"], self._kodi_auth()))
+        if stops:
+            # Up to ten seconds for each receiver that has gone away, during
+            # which the window, and the screen reader on it, froze.
+            earlier = self._stopping
+
+            def stop_receivers() -> None:
+                if earlier is not None:
+                    earlier.join()
+                for fn, *args in stops:
+                    try:
+                        fn(*args)
+                    except Exception:
+                        pass
+            self._stopping = self._teardown(stop_receivers, "receiver-stop")
         grouped, self._mc_grouped = list(self._mc_grouped), []
         if grouped:
-            # Nothing waits on this, and stop() is pressed on the UI thread.
-            threading.Thread(
-                target=lambda: musiccast_ungroup(grouped), daemon=True,
-                name="musiccast-ungroup").start()
+            self._teardown(lambda: musiccast_ungroup(grouped),
+                           "musiccast-ungroup")
         self._musiccast_restore()
         self._targets = []
         # Disconnect every Chromecast, not just the most recent one.
@@ -4689,9 +4852,10 @@ class MainFrame(wx.Frame):
         if cast and cast not in list(casts.values()):
             self._release_cast(cast)
         self._atvs.clear()
+        # Paused, then stopped or replaced: the button kept saying Resume.
+        self.btn_playpause.SetLabel("Pa&use")
 
-    @staticmethod
-    def _release_cast(cast) -> None:
+    def _release_cast(self, cast) -> None:
         """Stop the receiver's media and close the connection, off the UI thread.
 
         pychromecast 14 has neither Chromecast.stop_app() nor
@@ -4716,8 +4880,7 @@ class MainFrame(wx.Frame):
                 cast.disconnect(timeout=3)
             except Exception:
                 pass
-        threading.Thread(target=release, daemon=True,
-                         name="cast-release").start()
+        self._teardown(release, "cast-release")
 
     async def _cancel_stream(self, task: asyncio.Task) -> None:
         task.cancel()
@@ -4826,19 +4989,20 @@ class MainFrame(wx.Frame):
             self._airplay_pause()
             return
         primary = self.current
-        if primary and primary.kind == "kodi":
-            try:
-                kodi_pause(primary.key["base"], self._kodi_auth())
-                self.set_status("Play or pause sent to Kodi.")
-            except Exception as exc:
-                self.set_status(f"Kodi error: {exc}")
-            return
-        if primary and primary.kind == "roku":
-            try:
-                roku_key(primary.key["base"], "Play")
-                self.set_status("Play or pause sent to Roku.")
-            except Exception as exc:
-                self.set_status(f"Roku error: {exc}")
+        if primary and primary.kind in ("kodi", "roku"):
+            name = KIND_LABELS[primary.kind]
+
+            def send() -> None:
+                try:
+                    if primary.kind == "kodi":
+                        kodi_pause(primary.key["base"], self._kodi_auth())
+                    else:
+                        roku_key(primary.key["base"], "Play")
+                    message = f"Play or pause sent to {name}."
+                except Exception as exc:
+                    message = f"{name} error: {exc}"
+                self._ui(self.set_status, message)
+            threading.Thread(target=send, daemon=True, name="pause").start()
             return
         if primary and primary.kind in ("upnp", "sonos"):
             # A live capture has nothing to pause into: there is no buffer
@@ -4883,10 +5047,24 @@ class MainFrame(wx.Frame):
         return (not self._air_is_live
                 and self._air_kind in ("video", "youtube", "audio"))
 
+    @staticmethod
+    def _cast_position(status) -> Optional[float]:
+        """Where a Chromecast is now.
+
+        It reports its position on state changes, not while playing steadily,
+        so current_time stayed at 0 for a whole file and "Forward 10s" went
+        back to 10. pychromecast adds the time since the report.
+        """
+        position = getattr(status, "adjusted_current_time", None)
+        if position is None:
+            position = getattr(status, "current_time", None)
+        duration = getattr(status, "duration", None)
+        return min(position, duration) if position and duration else position
+
     def seek_relative(self, seconds: int) -> None:
         if self.cast:
             status = self.cast.media_controller.status
-            cur = getattr(status, "current_time", None)
+            cur = self._cast_position(status)
             if cur is None:
                 self.set_status("Stream not seekable.")
                 return
@@ -4913,6 +5091,7 @@ class MainFrame(wx.Frame):
         self._air_pos = target
         self._air_play_t0 = time.monotonic()
         self._air_state = "playing"
+        self.btn_playpause.SetLabel("Pa&use")
         # Wake the runners: each cancels its stream and reopens the source
         # at the new position on the same RAOP session.
         self._air_wake_all()
@@ -5082,10 +5261,13 @@ class MainFrame(wx.Frame):
         # Roku has no volume API, only the remote's own keys.
         for dev in list(self._targets):
             if dev.kind == "roku":
-                try:
-                    roku_key(dev.key["base"], "VolumeMute")
-                except Exception:
-                    pass
+                def send(base=dev.key["base"]) -> None:
+                    try:
+                        roku_key(base, "VolumeMute")
+                    except Exception:
+                        pass
+                threading.Thread(target=send, daemon=True,
+                                 name="roku-mute").start()
 
     def _on_seek_release(self, event) -> None:
         self._seek_slider(self.pos_slider.GetValue())
@@ -5132,7 +5314,7 @@ class MainFrame(wx.Frame):
             st = mc.status
             state = st.player_state or "idle"
             dur = int(st.duration) if st.duration else 0
-            cur = int(st.current_time) if st.current_time else 0
+            cur = int(self._cast_position(st) or 0)
             if dur:
                 self._updating_slider = True
                 self.pos_slider.SetRange(0, dur)
@@ -5173,14 +5355,18 @@ class MainFrame(wx.Frame):
         if not self._sources or not self._targets:
             return
         source = self._sources[0]
-        if self.cast:
+        for dev in list(self._targets):
+            # The receiver that dropped, not the first one selected: with a
+            # speaker first, the speaker was restarted and the TV was not.
+            cast = self._casts.get(dev.label)
+            if cast is None or dev.label in self._cast_live_loads:
+                continue
             try:
-                if (self.cast.media_controller.status.player_state == "IDLE"
-                        and self.current
-                        and self.current.label not in self._cast_live_loads):
+                if cast.media_controller.status.player_state == "IDLE":
                     self.set_status("Receiver dropped; reconnecting...")
-                    self._dispatch(self.current, source.url, source.mime, True)
-                    return
+                    src = next((s for s in self._sources if s.container
+                                == self._capture_container(dev, False)), source)
+                    self._dispatch(dev, src.url, src.mime, True)
             except Exception:
                 pass
         self._check_sonos_reconnect(source)
@@ -5348,7 +5534,8 @@ class MainFrame(wx.Frame):
             event.Veto()
             return
         try:
-            self.settings.set("volume", self.vol_slider.GetValue())
+            self.settings.set("volume", self._pre_mute_volume if self._muted
+                              else self.vol_slider.GetValue())
             self.hotkeys.unregister_all()
             self.status_timer.Stop()
             self.watchdog_timer.Stop()
@@ -5358,6 +5545,7 @@ class MainFrame(wx.Frame):
         except Exception:
             pass
         try:
+            self.Hide()         # the cleanup below can take a few seconds
             self.stop_silent()
             for fut in self._air_runner_futs:
                 if fut and not fut.done():
@@ -5367,6 +5555,9 @@ class MainFrame(wx.Frame):
                         fut.result(timeout=8)
                     except Exception:
                         pass
+            deadline = time.monotonic() + 8
+            for thread in self._teardown_threads:
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
         finally:
             zc, self._cast_zc = self._cast_zc, None
             if zc:

@@ -38,8 +38,9 @@ class NvdaSpeaker:
     no-op and the status bar carries on as the fallback.
     """
 
-    #: The DLL is 64-bit or 32-bit to match the host process, not the OS.
-    DLL_NAMES = ("nvdaControllerClient64.dll", "nvdaControllerClient32.dll")
+    #: NV Access dropped the bitness suffix in NVDA 2024.1. The bundled
+    #: 64-bit copy lives in bin/ and beside the frozen app's modules.
+    DLL_NAME = "nvdaControllerClient.dll"
 
     def __init__(self) -> None:
         self._dll = None
@@ -48,14 +49,14 @@ class NvdaSpeaker:
     def _search_paths(self) -> list:
         here = os.path.dirname(os.path.abspath(
             sys.executable if getattr(sys, "frozen", False) else __file__))
-        return [here, os.path.join(here, "nvda"), ""]
+        return [getattr(sys, "_MEIPASS", here), here,
+                os.path.join(here, "bin")]
 
     def _load(self) -> None:
-        name = self.DLL_NAMES[0 if sys.maxsize > 2**32 else 1]
         for folder in self._search_paths():
             try:
                 self._dll = ctypes.windll.LoadLibrary(
-                    os.path.join(folder, name) if folder else name)
+                    os.path.join(folder, self.DLL_NAME))
                 return
             except Exception:
                 continue
@@ -440,6 +441,13 @@ class SettingsDialog(wx.Dialog):
         self.settings = settings
         self._outputs = output_devices or [("Default output", "")]
         self._inputs = input_devices or [("No microphone", "")]
+        # A saved device that is unplugged stays listed: OK on any other
+        # setting used to reset it to the default without a word.
+        for key, pairs in (("capture_audio_device", self._outputs),
+                           ("capture_mic_device", self._inputs)):
+            saved = settings[key]
+            if saved and saved not in [name for _, name in pairs]:
+                pairs.append((f"{saved} (not connected)", saved))
 
         panel = wx.Panel(self)
         box = wx.BoxSizer(wx.VERTICAL)

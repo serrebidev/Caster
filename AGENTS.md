@@ -1006,6 +1006,24 @@ real time by nature: a live source cannot be buffered faster than it airs.
   `uv venv -p 3.14` + requirements, then a driver that clicks the real buttons
   against R&B Room (AirPlay) and RB Room (Cast). 19/19 on 2026-12-07.
 
+## Audit 2026-12-22
+
+- `bin/nvdaControllerClient.dll` (NV Access signed, x64, no bitness suffix since
+  NVDA 2024.1) must ship through `caster.spec`. No release up to 0.5.38 had any
+  copy, so `NvdaSpeaker` was silent and nothing reported it.
+- Read a Cast position with `_cast_position()` (`adjusted_current_time`), never
+  `current_time`: on RB Room it stayed 0 at 24 s and Forward 10s went to 10.
+- `_stop_flag` cannot tell a worker its cast was replaced: the next cast clears
+  it. Workers keep `session = self._targets` and ask `_is_current(session)`.
+- Receiver stops and MusicCast restore run through `_teardown()`; exit waits up
+  to 8 s for them. A plain daemon thread dies at Quit.
+- `TsSource` drops a connection with `shutdown()`, not `close()`: close waits for
+  the blocked read (13.5 s measured).
+- An HLS playlist is live only without ENDLIST. A VOD marked live is looped by
+  the watchdog.
+- This PC sets `PYTHONUTF8=1`, which hides locale-decoding bugs in tests. The
+  frozen app does not have it. Pass `encoding=` to subprocess calls.
+
 ## Agent skills
 
 ### Issue tracker

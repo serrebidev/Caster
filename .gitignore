@@ -11,6 +11,7 @@ dist/
 *.jsonl
 *.txt
 !requirements.txt
+!bin/*.txt
 
 # Workspace
 .freebuff/

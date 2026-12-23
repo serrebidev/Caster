@@ -85,6 +85,9 @@ def frame():
     obj._air_wakes = {}
     obj._relay = None
     obj._cast_zc = None
+    obj._stopping = None
+    obj._teardown_threads = []
+    obj.btn_playpause = types.SimpleNamespace(SetLabel=lambda text: None)
     return obj
 
 

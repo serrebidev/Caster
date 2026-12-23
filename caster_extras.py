@@ -610,6 +610,8 @@ class FileServer:
                 if start > end or start >= size:
                     self.send_response(416)
                     self.send_header("Content-Range", f"bytes */{size}")
+                    # Without it a kept-alive client waits for a body.
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
                 length = end - start + 1
@@ -1292,7 +1294,9 @@ def list_input_devices() -> list:
         proc = subprocess.run(
             [_find_ffmpeg(), "-hide_banner", "-list_devices", "true",
              "-f", "dshow", "-i", "dummy"],
-            capture_output=True, text=True, timeout=20, **_no_window_kwargs())
+            # ffmpeg writes UTF-8 whatever the Windows code page is.
+            capture_output=True, encoding="utf-8", errors="replace",
+            timeout=20, **_no_window_kwargs())
     except Exception:
         return devices
     # ffmpeg lists devices on stderr, audio ones tagged "(audio)".

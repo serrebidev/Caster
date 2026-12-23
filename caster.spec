@@ -9,8 +9,10 @@ block_cipher = None
 a = Analysis(
     ["caster.py"],
     pathex=[],
-    binaries=[],
-    datas=[],
+    binaries=([("bin/nvdaControllerClient.dll", ".")]
+              if sys.platform == "win32" else []),
+    datas=([("bin/nvdaControllerClient-license.txt", ".")]
+           if sys.platform == "win32" else []),
     hiddenimports=[
         "wx",
         "pyatv",
