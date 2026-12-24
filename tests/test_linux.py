@@ -94,6 +94,14 @@ def test_a_second_start_hands_its_request_over(monkeypatch, tmp_path):
         cl.serve_requests(server, got.put)
         assert cl.hand_over("window 77")
         assert got.get(timeout=5) == "window 77"
+        # While it closes it takes no more: the next start opens its own window.
+        cl.release_instance(server)
+        assert not cl.hand_over("screen")
+        with cl.claim_instance() as following:
+            cl.serve_requests(following, got.put)
+            assert cl.hand_over("screen")
+            assert got.get(timeout=5) == "screen"
+            cl.release_instance(following)
 
 
 @pytest.mark.skipif(sys.platform == "darwin", reason="no capture on macOS")

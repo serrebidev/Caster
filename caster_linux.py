@@ -502,6 +502,16 @@ def claim_instance():
         return None
 
 
+def release_instance(server) -> None:
+    """Take no more requests: a closing Caster would lose them."""
+    try:
+        # close() alone leaves it open while serve_requests waits in accept().
+        server.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    server.close()
+
+
 def serve_requests(server, handle) -> None:
     def work() -> None:
         while True:

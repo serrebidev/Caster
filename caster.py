@@ -2458,6 +2458,7 @@ class MainFrame(wx.Frame):
         self._mc_epoch = 0
         self._tray = None
         self._cast_dialog = None
+        self.instance = None            # what a second start talks to
         #: The thread telling receivers to stop; the next cast waits for it,
         #: or a late stop would end the new playback.
         self._stopping: Optional[threading.Thread] = None
@@ -6107,6 +6108,8 @@ class MainFrame(wx.Frame):
             self.Hide()
             event.Veto()
             return
+        if self.instance:
+            caster_linux.release_instance(self.instance)
         try:
             self.settings.set("volume", self._pre_mute_volume if self._muted
                               else self.vol_slider.GetValue())
@@ -6186,6 +6189,7 @@ def main() -> None:
     app = wx.App(False)
     frame = MainFrame(show=request == "show")
     if server:
+        frame.instance = server
         caster_linux.serve_requests(
             server, lambda text: wx.CallAfter(frame.choose_and_cast, text))
     if request != "show":
