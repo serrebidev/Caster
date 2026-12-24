@@ -243,7 +243,7 @@ import caster_update
 APP_TITLE = "Caster"
 CAN_CAPTURE = sys.platform == "win32" or caster_linux.IS_LINUX
 CAPTURE_UNSUPPORTED = "Screen, window and system audio casting need Windows or Linux."
-APP_VERSION = "0.6.3"
+APP_VERSION = "0.6.4"
 
 #: Diagnostic timeline, off unless CASTER_TRACE names a file. Buffering is a
 #: timing problem and timing problems are invisible from a status bar, so this
