@@ -4,7 +4,7 @@ wxPython>=4.3.1
 dbus-next>=0.2.3; platform_system == "Linux"
 # Linux window capture (caster_linux.py).
 python-xlib>=0.33; platform_system == "Linux"
-pychromecast>=14.0.10
+pychromecast>=14.1.1
 pyatv>=0.18.0
 miniaudio>=1.73
 zeroconf>=0.154.1
